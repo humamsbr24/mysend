@@ -1,0 +1,5 @@
+{
+  "name": "MySend",
+  "description": "نقل ملفات وصور ورسائل بين الآيفون والكمبيوتر عبر شبكة الراوتر، مباشرة من جهاز لجهاز (WebRTC).",
+  "requestFramePermissions": []
+}

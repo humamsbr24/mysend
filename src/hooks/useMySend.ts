@@ -1,0 +1,1345 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import Peer, { type DataConnection } from 'peerjs';
+import type {
+  ActiveTransferState,
+  AppSettings,
+  ChatMessage,
+  ConnectionState,
+  DeviceKind,
+  IncomingOffer,
+  ToastItem,
+  TransferFileProgress,
+  TransferHistoryEntry,
+  TrustedDevice,
+} from '../types';
+import { categorizeFile, detectDefaultDevice } from '../utils/format';
+import { playNotificationSound, type SoundKind } from '../utils/sound';
+
+const PEER_PREFIX = 'mysend-v1-';
+const CHUNK_SIZE = 64 * 1024;
+const MAX_HISTORY = 150;
+const MAX_MESSAGES = 200;
+
+interface WireHi {
+  t: 'hi';
+  name: string;
+  deviceKind?: DeviceKind;
+}
+
+interface WireTxt {
+  t: 'txt';
+  id?: string;
+  v: string;
+  kind?: 'chat' | 'clipboard';
+  ts?: number;
+}
+
+interface WireOffer {
+  t: 'offer';
+  id: string;
+  files: Array<{ name: string; size: number; type: string }>;
+}
+
+interface WireReply {
+  t: 'yes' | 'no';
+  id: string;
+}
+
+interface WireChunk {
+  t: 'c';
+  d: ArrayBuffer | Uint8Array;
+}
+
+interface WireEof {
+  t: 'eof';
+}
+
+interface WireCancel {
+  t: 'cancel';
+}
+
+type WirePacket =
+  | WireHi
+  | WireTxt
+  | WireOffer
+  | WireReply
+  | WireChunk
+  | WireEof
+  | WireCancel;
+
+interface IncomingTransferRuntime {
+  id: string;
+  peerCode: string;
+  peerName: string;
+  files: Array<{ name: string; size: number; type: string }>;
+  currentIndex: number;
+  parts: ArrayBuffer[];
+  currentFileGot: number;
+  totalGot: number;
+  totalBytes: number;
+  startedAt: number;
+  lastSampleTime: number;
+  lastSampleBytes: number;
+  smoothedSpeed: number;
+  completedIds: string[];
+}
+
+function getOrCreateMyCode(): string {
+  try {
+    const existing = localStorage.getItem('ms_code');
+    if (existing && /^\d{6}$/.test(existing)) return existing;
+    const generated = String(100000 + Math.floor(Math.random() * 900000));
+    localStorage.setItem('ms_code', generated);
+    return generated;
+  } catch {
+    return String(100000 + Math.floor(Math.random() * 900000));
+  }
+}
+
+function inferDeviceKindFromName(name: string): DeviceKind {
+  const low = name.toLowerCase();
+  if (low.includes('iphone') || low.includes('ipad')) return 'iphone';
+  if (low.includes('android')) return 'android';
+  if (low.includes('لابتوب') || low.includes('laptop') || low.includes('macbook')) return 'laptop';
+  return 'desktop';
+}
+
+function loadTrustedDevices(): Record<string, TrustedDevice> {
+  try {
+    const v2 = localStorage.getItem('ms_trust_v2');
+    if (v2) return JSON.parse(v2) as Record<string, TrustedDevice>;
+    const v1 = localStorage.getItem('ms_trust');
+    if (v1) {
+      const parsed = JSON.parse(v1) as Record<string, { name?: string }>;
+      const migrated: Record<string, TrustedDevice> = {};
+      for (const [code, val] of Object.entries(parsed)) {
+        const name = val?.name || 'جهاز محفوظ';
+        migrated[code] = {
+          code,
+          name,
+          deviceKind: inferDeviceKindFromName(name),
+          lastConnectedAt: Date.now(),
+        };
+      }
+      localStorage.setItem('ms_trust_v2', JSON.stringify(migrated));
+      return migrated;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function loadSettings(): AppSettings {
+  const defaults = detectDefaultDevice();
+  const base: AppSettings = {
+    theme: 'auto',
+    deviceName: defaults.name,
+    deviceKind: defaults.kind,
+    soundEnabled: true,
+    browserNotifications: false,
+    fileViewMode: 'list',
+    autoAcceptTrusted: false,
+  };
+  try {
+    const raw = localStorage.getItem('ms_settings_v2');
+    if (raw) {
+      return { ...base, ...(JSON.parse(raw) as Partial<AppSettings>) };
+    }
+  } catch {
+    // ignore
+  }
+  return base;
+}
+
+function loadHistory(): TransferHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem('ms_history_v2');
+    if (raw) {
+      const items = JSON.parse(raw) as TransferHistoryEntry[];
+      return items.map((item) => ({ ...item, canResend: false }));
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function loadMessages(): ChatMessage[] {
+  try {
+    const raw = localStorage.getItem('ms_messages_v2');
+    if (raw) return JSON.parse(raw) as ChatMessage[];
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function makeId(prefix = 'id'): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function useMySend() {
+  const [myCode] = useState<string>(() => getOrCreateMyCode());
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [trustedDevices, setTrustedDevices] = useState<Record<string, TrustedDevice>>(() =>
+    loadTrustedDevices()
+  );
+  const [history, setHistory] = useState<TransferHistoryEntry[]>(() => loadHistory());
+  const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages());
+
+  const [connectionState, setConnectionState] = useState<ConnectionState>('initializing');
+  const [statusMessage, setStatusMessage] = useState<string>('جارٍ الاتصال بخادم التعارف…');
+  const [connectedCode, setConnectedCode] = useState<string | null>(null);
+  const [activeTransfer, setActiveTransfer] = useState<ActiveTransferState | null>(null);
+  const [incomingOffer, setIncomingOffer] = useState<IncomingOffer | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const peerRef = useRef<Peer | null>(null);
+  const connRef = useRef<DataConnection | null>(null);
+  const settingsRef = useRef(settings);
+  const trustedRef = useRef(trustedDevices);
+  const incomingRef = useRef<IncomingTransferRuntime | null>(null);
+  const pendingRepliesRef = useRef<Record<string, (accepted: boolean) => void>>({});
+  const cancelSendRef = useRef<boolean>(false);
+  const blobMapRef = useRef<Map<string, Blob>>(new Map());
+  const blobUrlMapRef = useRef<Map<string, string>>(new Map());
+  const [, setBlobTick] = useState(0);
+
+  settingsRef.current = settings;
+  trustedRef.current = trustedDevices;
+
+  // Persist settings and apply theme class
+  useEffect(() => {
+    try {
+      localStorage.setItem('ms_settings_v2', JSON.stringify(settings));
+    } catch {
+      // ignore
+    }
+
+    const applyTheme = () => {
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const isDark = settings.theme === 'dark' || (settings.theme === 'auto' && prefersDark);
+      document.documentElement.classList.toggle('dark', isDark);
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', isDark ? '#0B1422' : '#F4F7FA');
+      }
+    };
+
+    applyTheme();
+    if (settings.theme === 'auto') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener('change', applyTheme);
+      return () => mq.removeEventListener('change', applyTheme);
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ms_trust_v2', JSON.stringify(trustedDevices));
+    } catch {
+      // ignore
+    }
+  }, [trustedDevices]);
+
+  useEffect(() => {
+    try {
+      const serializable = history.slice(0, MAX_HISTORY).map(({ canResend: _c, ...rest }) => rest);
+      localStorage.setItem('ms_history_v2', JSON.stringify(serializable));
+    } catch {
+      // ignore
+    }
+  }, [history]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ms_messages_v2', JSON.stringify(messages.slice(-MAX_MESSAGES)));
+    } catch {
+      // ignore
+    }
+  }, [messages]);
+
+  // Cleanup object URLs on unmount
+  useEffect(() => {
+    const urls = blobUrlMapRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const notify = useCallback(
+    (
+      title: string,
+      options?: {
+        description?: string;
+        tone?: ToastItem['tone'];
+        sound?: SoundKind;
+        browser?: boolean;
+      }
+    ) => {
+      const id = makeId('toast');
+      const tone = options?.tone || 'info';
+      setToasts((prev) => [...prev.slice(-3), { id, title, description: options?.description, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4200);
+
+      if (options?.sound && settingsRef.current.soundEnabled) {
+        playNotificationSound(options.sound);
+      }
+
+      if (
+        options?.browser &&
+        settingsRef.current.browserNotifications &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted' &&
+        document.visibilityState !== 'visible'
+      ) {
+        try {
+          new Notification(title, {
+            body: options.description,
+            icon: '/icon-192.png',
+          });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    []
+  );
+
+  const getDeviceDisplayName = useCallback(
+    (code: string) => {
+      const d = trustedRef.current[code];
+      if (!d) return `جهاز (${code})`;
+      return d.customName?.trim() || d.name || `جهاز (${code})`;
+    },
+    []
+  );
+
+  const registerBlob = useCallback((historyId: string, blob: Blob) => {
+    blobMapRef.current.set(historyId, blob);
+    setBlobTick((t) => t + 1);
+  }, []);
+
+  const getBlob = useCallback((historyId: string): Blob | undefined => {
+    return blobMapRef.current.get(historyId);
+  }, []);
+
+  const getBlobUrl = useCallback((historyId: string): string | undefined => {
+    const existing = blobUrlMapRef.current.get(historyId);
+    if (existing) return existing;
+    const blob = blobMapRef.current.get(historyId);
+    if (!blob) return undefined;
+    const url = URL.createObjectURL(blob);
+    blobUrlMapRef.current.set(historyId, url);
+    return url;
+  }, []);
+
+  const appendHistory = useCallback((entries: TransferHistoryEntry[]) => {
+    setHistory((prev) => [...entries, ...prev].slice(0, MAX_HISTORY));
+  }, []);
+
+  const appendMessage = useCallback((msg: ChatMessage) => {
+    setMessages((prev) => [...prev.slice(-(MAX_MESSAGES - 1)), msg]);
+  }, []);
+
+  const startReceiving = useCallback(
+    (offer: IncomingOffer, conn: DataConnection) => {
+      const totalBytes = offer.files.reduce((sum, f) => sum + f.size, 0) || 1;
+      const now = Date.now();
+      incomingRef.current = {
+        id: offer.id,
+        peerCode: offer.peerCode,
+        peerName: offer.peerName,
+        files: offer.files,
+        currentIndex: 0,
+        parts: [],
+        currentFileGot: 0,
+        totalGot: 0,
+        totalBytes,
+        startedAt: now,
+        lastSampleTime: now,
+        lastSampleBytes: 0,
+        smoothedSpeed: 0,
+        completedIds: [],
+      };
+
+      setActiveTransfer({
+        id: offer.id,
+        direction: 'receive',
+        peerCode: offer.peerCode,
+        peerName: offer.peerName,
+        files: offer.files.map((f, idx) => ({
+          index: idx,
+          name: f.name,
+          size: f.size,
+          type: f.type,
+          transferred: 0,
+          status: idx === 0 ? 'active' : 'pending',
+        })),
+        currentFileIndex: 0,
+        totalBytes,
+        transferredBytes: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        startedAt: now,
+      });
+
+      conn.send({ t: 'yes', id: offer.id } satisfies WireReply);
+    },
+    []
+  );
+
+  const handlePacket = useCallback(
+    (conn: DataConnection, raw: unknown) => {
+      const data = raw as WirePacket;
+      if (!data || typeof data !== 'object' || !('t' in data)) return;
+      const code = conn.peer.startsWith(PEER_PREFIX) ? conn.peer.slice(PEER_PREFIX.length) : conn.peer;
+
+      switch (data.t) {
+        case 'hi': {
+          const incomingName = data.name?.trim() || 'جهاز';
+          const kind = data.deviceKind || inferDeviceKindFromName(incomingName);
+          setTrustedDevices((prev) => {
+            const existing = prev[code];
+            return {
+              ...prev,
+              [code]: {
+                code,
+                name: incomingName,
+                customName: existing?.customName,
+                deviceKind: kind,
+                lastConnectedAt: Date.now(),
+              },
+            };
+          });
+          setStatusMessage(`متصل بـ ${trustedRef.current[code]?.customName || incomingName}`);
+          break;
+        }
+
+        case 'txt': {
+          const peerName = getDeviceDisplayName(code);
+          const kind = data.kind || 'chat';
+          appendMessage({
+            id: data.id || makeId('msg'),
+            direction: 'received',
+            kind,
+            text: data.v,
+            timestamp: data.ts || Date.now(),
+            peerCode: code,
+            peerName,
+          });
+          notify(kind === 'clipboard' ? `نص حافظة من ${peerName}` : `رسالة من ${peerName}`, {
+            description: data.v.length > 70 ? `${data.v.slice(0, 70)}…` : data.v,
+            tone: 'info',
+            sound: 'receive',
+            browser: true,
+          });
+          break;
+        }
+
+        case 'offer': {
+          const peerName = getDeviceDisplayName(code);
+          const offer: IncomingOffer = {
+            id: data.id,
+            peerCode: code,
+            peerName,
+            files: data.files,
+            receivedAt: Date.now(),
+          };
+          if (settingsRef.current.autoAcceptTrusted && trustedRef.current[code]) {
+            startReceiving(offer, conn);
+            notify(`جارٍ استلام ${offer.files.length} ملف من ${peerName}`, {
+              tone: 'info',
+              sound: 'receive',
+              browser: true,
+            });
+          } else {
+            setIncomingOffer(offer);
+            notify(`طلب إرسال من ${peerName}`, {
+              description: `${offer.files.length} ملف بانتظار موافقتك`,
+              tone: 'info',
+              sound: 'receive',
+              browser: true,
+            });
+          }
+          break;
+        }
+
+        case 'yes':
+        case 'no': {
+          const resolver = pendingRepliesRef.current[data.id];
+          if (resolver) {
+            resolver(data.t === 'yes');
+            delete pendingRepliesRef.current[data.id];
+          }
+          break;
+        }
+
+        case 'c': {
+          const inc = incomingRef.current;
+          if (!inc) return;
+          const chunk = data.d;
+          const buf =
+            chunk instanceof ArrayBuffer
+              ? chunk
+              : chunk instanceof Uint8Array
+                ? chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength)
+                : null;
+          if (!buf) return;
+
+          inc.parts.push(buf as ArrayBuffer);
+          inc.currentFileGot += buf.byteLength;
+          inc.totalGot += buf.byteLength;
+
+          const now = Date.now();
+          const dt = (now - inc.lastSampleTime) / 1000;
+          if (dt >= 0.25) {
+            const inst = (inc.totalGot - inc.lastSampleBytes) / dt;
+            inc.smoothedSpeed = inc.smoothedSpeed > 0 ? inc.smoothedSpeed * 0.6 + inst * 0.4 : inst;
+            inc.lastSampleTime = now;
+            inc.lastSampleBytes = inc.totalGot;
+          }
+
+          const remaining = Math.max(0, inc.totalBytes - inc.totalGot);
+          const eta = inc.smoothedSpeed > 100 ? remaining / inc.smoothedSpeed : null;
+          const curIdx = inc.currentIndex;
+
+          setActiveTransfer((prev) => {
+            if (!prev || prev.id !== inc.id) return prev;
+            const nextFiles = prev.files.map((f, idx) =>
+              idx === curIdx
+                ? { ...f, transferred: Math.min(f.size, inc.currentFileGot), status: 'active' as const }
+                : f
+            );
+            return {
+              ...prev,
+              files: nextFiles,
+              currentFileIndex: curIdx,
+              transferredBytes: Math.min(inc.totalBytes, inc.totalGot),
+              speedBytesPerSec: inc.smoothedSpeed,
+              etaSeconds: eta,
+            };
+          });
+          break;
+        }
+
+        case 'eof': {
+          const inc = incomingRef.current;
+          if (!inc) return;
+          const fileMeta = inc.files[inc.currentIndex];
+          if (!fileMeta) return;
+
+          const blob = new Blob(inc.parts, {
+            type: fileMeta.type || 'application/octet-stream',
+          });
+          const historyId = makeId('hist');
+          registerBlob(historyId, blob);
+
+          const { category } = categorizeFile(fileMeta.name, fileMeta.type);
+          const entry: TransferHistoryEntry = {
+            id: historyId,
+            direction: 'received',
+            fileName: fileMeta.name,
+            fileSize: blob.size || fileMeta.size,
+            fileType: fileMeta.type || 'application/octet-stream',
+            category,
+            timestamp: Date.now(),
+            status: 'success',
+            peerCode: inc.peerCode,
+            peerName: inc.peerName,
+            canResend: true,
+          };
+
+          appendHistory([entry]);
+          inc.completedIds.push(historyId);
+          inc.parts = [];
+          inc.currentFileGot = 0;
+          const finishedIdx = inc.currentIndex;
+          inc.currentIndex += 1;
+
+          if (inc.currentIndex >= inc.files.length) {
+            appendMessage({
+              id: makeId('msg'),
+              direction: 'received',
+              kind: 'file',
+              historyIds: [...inc.completedIds],
+              timestamp: Date.now(),
+              peerCode: inc.peerCode,
+              peerName: inc.peerName,
+            });
+            notify(`تم استلام ${inc.files.length} ملف بنجاح`, {
+              description: `من ${inc.peerName}`,
+              tone: 'success',
+              sound: 'complete',
+              browser: true,
+            });
+            incomingRef.current = null;
+            setActiveTransfer(null);
+          } else {
+            const nextIdx = inc.currentIndex;
+            setActiveTransfer((prev) => {
+              if (!prev || prev.id !== inc.id) return prev;
+              const nextFiles = prev.files.map((f, idx) => {
+                if (idx === finishedIdx) return { ...f, transferred: f.size, status: 'done' as const };
+                if (idx === nextIdx) return { ...f, status: 'active' as const };
+                return f;
+              });
+              return { ...prev, files: nextFiles, currentFileIndex: nextIdx };
+            });
+          }
+          break;
+        }
+
+        case 'cancel': {
+          const inc = incomingRef.current;
+          if (inc) {
+            const cancelledEntries: TransferHistoryEntry[] = inc.files
+              .slice(inc.currentIndex)
+              .map((f) => ({
+                id: makeId('hist'),
+                direction: 'received',
+                fileName: f.name,
+                fileSize: f.size,
+                fileType: f.type,
+                category: categorizeFile(f.name, f.type).category,
+                timestamp: Date.now(),
+                status: 'cancelled',
+                peerCode: inc.peerCode,
+                peerName: inc.peerName,
+                canResend: false,
+              }));
+            if (cancelledEntries.length) appendHistory(cancelledEntries);
+            if (inc.completedIds.length) {
+              appendMessage({
+                id: makeId('msg'),
+                direction: 'received',
+                kind: 'file',
+                historyIds: [...inc.completedIds],
+                timestamp: Date.now(),
+                peerCode: inc.peerCode,
+                peerName: inc.peerName,
+              });
+            }
+            incomingRef.current = null;
+            setActiveTransfer(null);
+            notify('ألغى المرسل عملية النقل', { tone: 'warning', sound: 'reject' });
+          }
+          setIncomingOffer((prev) => (prev && prev.peerCode === code ? null : prev));
+          break;
+        }
+      }
+    },
+    [appendHistory, appendMessage, getDeviceDisplayName, notify, registerBlob, startReceiving]
+  );
+
+  const setupConnection = useCallback(
+    (conn: DataConnection) => {
+      const code = conn.peer.startsWith(PEER_PREFIX) ? conn.peer.slice(PEER_PREFIX.length) : conn.peer;
+
+      conn.on('open', () => {
+        if (connRef.current && connRef.current !== conn) {
+          try {
+            connRef.current.close();
+          } catch {
+            // ignore
+          }
+        }
+        connRef.current = conn;
+        setConnectedCode(code);
+        setConnectionState('connected');
+        const displayName = getDeviceDisplayName(code);
+        setStatusMessage(`متصل بـ ${displayName}`);
+
+        conn.send({
+          t: 'hi',
+          name: settingsRef.current.deviceName,
+          deviceKind: settingsRef.current.deviceKind,
+        } satisfies WireHi);
+
+        notify(`تم الاتصال بـ ${displayName}`, {
+          tone: 'success',
+          sound: 'connect',
+        });
+      });
+
+      conn.on('data', (d) => handlePacket(conn, d));
+
+      conn.on('close', () => {
+        if (connRef.current === conn) {
+          connRef.current = null;
+          setConnectedCode(null);
+          setConnectionState('ready');
+          setStatusMessage('انقطع الاتصال · جاهز لإعادة الربط');
+          if (incomingRef.current) {
+            incomingRef.current = null;
+            setActiveTransfer(null);
+          }
+          cancelSendRef.current = true;
+          Object.values(pendingRepliesRef.current).forEach((fn) => fn(false));
+          pendingRepliesRef.current = {};
+          notify('انقطع الاتصال بالجهاز الآخر', { tone: 'warning' });
+        }
+      });
+
+      conn.on('error', () => {
+        if (connRef.current !== conn) {
+          setConnectionState('ready');
+          setStatusMessage('تعذّر إتمام الاتصال بالجهاز');
+        }
+      });
+    },
+    [getDeviceDisplayName, handlePacket, notify]
+  );
+
+  // Initialize PeerJS
+  useEffect(() => {
+    const peer = new Peer(`${PEER_PREFIX}${myCode}`, {
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+        ],
+      },
+    });
+    peerRef.current = peer;
+
+    peer.on('open', () => {
+      if (connRef.current) {
+        setConnectionState('connected');
+      } else {
+        setConnectionState('ready');
+        setStatusMessage('جاهز للاتصال');
+      }
+    });
+
+    peer.on('connection', (conn) => setupConnection(conn));
+
+    peer.on('disconnected', () => {
+      setConnectionState('reconnecting');
+      setStatusMessage('إعادة الاتصال بخادم التعارف…');
+      window.setTimeout(() => {
+        if (peer.disconnected && !peer.destroyed) {
+          peer.reconnect();
+        }
+      }, 2000);
+    });
+
+    peer.on('error', (err) => {
+      const type = (err as { type?: string })?.type;
+      if (type === 'peer-unavailable') {
+        setConnectionState(connRef.current ? 'connected' : 'ready');
+        setStatusMessage('الجهاز الآخر غير متاح حالياً');
+        notify('الجهاز غير متاح', {
+          description: 'تأكد من فتح MySend على الجهاز الآخر ثم اضغط اتصال.',
+          tone: 'warning',
+        });
+      } else if (type === 'unavailable-id') {
+        setConnectionState('error');
+        setStatusMessage('MySend مفتوح في نافذة أخرى على هذا الجهاز');
+      } else if (type === 'network' || type === 'server-error') {
+        setConnectionState('error');
+        setStatusMessage('تعذّر الاتصال بخادم التعارف (تحقق من الإنترنت)');
+      } else {
+        setConnectionState(connRef.current ? 'connected' : 'ready');
+        setStatusMessage(`حدث خطأ في الاتصال (${type || 'غير معروف'})`);
+      }
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && peer.disconnected && !peer.destroyed) {
+        peer.reconnect();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      try {
+        connRef.current?.close();
+      } catch {
+        // ignore
+      }
+      peer.destroy();
+      peerRef.current = null;
+      connRef.current = null;
+    };
+  }, [myCode, notify, setupConnection]);
+
+  const connectTo = useCallback(
+    (rawCode: string) => {
+      const code = rawCode.replace(/\D/g, '');
+      if (code.length !== 6) {
+        notify('أدخل رمزاً من 6 أرقام', { tone: 'warning' });
+        return;
+      }
+      if (code === myCode) {
+        notify('لا يمكن الاتصال برمز نفس الجهاز', { tone: 'warning' });
+        return;
+      }
+      const peer = peerRef.current;
+      if (!peer || peer.disconnected) {
+        notify('الاتصال بالخادم غير جاهز بعد', { tone: 'warning' });
+        return;
+      }
+      setConnectionState('connecting');
+      setStatusMessage(`جارٍ الاتصال بـ ${getDeviceDisplayName(code)}…`);
+      const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
+      setupConnection(conn);
+    },
+    [getDeviceDisplayName, myCode, notify, setupConnection]
+  );
+
+  const disconnectPeer = useCallback(() => {
+    if (connRef.current) {
+      try {
+        connRef.current.close();
+      } catch {
+        // ignore
+      }
+      connRef.current = null;
+    }
+    setConnectedCode(null);
+    setConnectionState('ready');
+    setStatusMessage('جاهز للاتصال');
+  }, []);
+
+  const respondToOffer = useCallback(
+    (accepted: boolean) => {
+      const offer = incomingOffer;
+      if (!offer) return;
+      setIncomingOffer(null);
+      const conn = connRef.current;
+      if (!conn) return;
+
+      if (accepted) {
+        startReceiving(offer, conn);
+      } else {
+        conn.send({ t: 'no', id: offer.id } satisfies WireReply);
+        const rejectedEntries: TransferHistoryEntry[] = offer.files.map((f) => ({
+          id: makeId('hist'),
+          direction: 'received',
+          fileName: f.name,
+          fileSize: f.size,
+          fileType: f.type,
+          category: categorizeFile(f.name, f.type).category,
+          timestamp: Date.now(),
+          status: 'rejected',
+          peerCode: offer.peerCode,
+          peerName: offer.peerName,
+          canResend: false,
+        }));
+        appendHistory(rejectedEntries);
+        notify('تم رفض استلام الملفات', { tone: 'info' });
+      }
+    },
+    [appendHistory, incomingOffer, notify, startReceiving]
+  );
+
+  const sendFiles = useCallback(
+    async (inputFiles: FileList | File[]) => {
+      const files = Array.from(inputFiles);
+      if (!files.length) return;
+      const conn = connRef.current;
+      const code = connectedCode;
+      if (!conn || !code) {
+        notify('اتصل بجهاز أولاً قبل الإرسال', { tone: 'warning' });
+        return;
+      }
+
+      const transferId = makeId('tx');
+      const peerName = getDeviceDisplayName(code);
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0) || 1;
+      const now = Date.now();
+
+      const initialFiles: TransferFileProgress[] = files.map((f, idx) => ({
+        index: idx,
+        name: f.name,
+        size: f.size,
+        type: f.type || 'application/octet-stream',
+        transferred: 0,
+        status: 'pending',
+      }));
+
+      setActiveTransfer({
+        id: transferId,
+        direction: 'send',
+        peerCode: code,
+        peerName,
+        files: initialFiles,
+        currentFileIndex: 0,
+        totalBytes,
+        transferredBytes: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        startedAt: now,
+        waitingApproval: true,
+      });
+
+      conn.send({
+        t: 'offer',
+        id: transferId,
+        files: files.map((f) => ({
+          name: f.name,
+          size: f.size,
+          type: f.type || 'application/octet-stream',
+        })),
+      } satisfies WireOffer);
+
+      const accepted = await new Promise<boolean>((resolve) => {
+        pendingRepliesRef.current[transferId] = resolve;
+      });
+      delete pendingRepliesRef.current[transferId];
+
+      if (!accepted) {
+        setActiveTransfer(null);
+        const rejectedHistory: TransferHistoryEntry[] = files.map((f) => {
+          const histId = makeId('hist');
+          registerBlob(histId, f);
+          return {
+            id: histId,
+            direction: 'sent',
+            fileName: f.name,
+            fileSize: f.size,
+            fileType: f.type || 'application/octet-stream',
+            category: categorizeFile(f.name, f.type).category,
+            timestamp: Date.now(),
+            status: 'rejected',
+            peerCode: code,
+            peerName,
+            canResend: true,
+          };
+        });
+        appendHistory(rejectedHistory);
+        notify(`رفض ${peerName} استلام الملفات`, {
+          tone: 'error',
+          sound: 'reject',
+          browser: true,
+        });
+        return;
+      }
+
+      cancelSendRef.current = false;
+      let sentTotal = 0;
+      let lastSampleTime = Date.now();
+      let lastSampleBytes = 0;
+      let smoothedSpeed = 0;
+      const sentIds: string[] = [];
+
+      setActiveTransfer((prev) =>
+        prev && prev.id === transferId
+          ? {
+              ...prev,
+              waitingApproval: false,
+              startedAt: Date.now(),
+              files: prev.files.map((f, idx) => (idx === 0 ? { ...f, status: 'active' } : f)),
+            }
+          : prev
+      );
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        let fileSent = 0;
+
+        setActiveTransfer((prev) => {
+          if (!prev || prev.id !== transferId) return prev;
+          return {
+            ...prev,
+            currentFileIndex: i,
+            files: prev.files.map((f, idx) => (idx === i ? { ...f, status: 'active' } : f)),
+          };
+        });
+
+        for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
+          if (cancelSendRef.current || connRef.current !== conn) {
+            if (connRef.current === conn) {
+              conn.send({ t: 'cancel' } satisfies WireCancel);
+            }
+            const cancelledHistory: TransferHistoryEntry[] = files.slice(i).map((f) => {
+              const histId = makeId('hist');
+              registerBlob(histId, f);
+              return {
+                id: histId,
+                direction: 'sent',
+                fileName: f.name,
+                fileSize: f.size,
+                fileType: f.type || 'application/octet-stream',
+                category: categorizeFile(f.name, f.type).category,
+                timestamp: Date.now(),
+                status: 'cancelled',
+                peerCode: code,
+                peerName,
+                canResend: true,
+              };
+            });
+            appendHistory(cancelledHistory);
+            if (sentIds.length) {
+              appendMessage({
+                id: makeId('msg'),
+                direction: 'sent',
+                kind: 'file',
+                historyIds: sentIds,
+                timestamp: Date.now(),
+                peerCode: code,
+                peerName,
+              });
+            }
+            setActiveTransfer(null);
+            notify('تم إلغاء الإرسال', { tone: 'warning', sound: 'reject' });
+            return;
+          }
+
+          const dc = (conn as unknown as { dataChannel?: RTCDataChannel; bufferSize?: number }).dataChannel;
+          const peerBufferSize = (conn as unknown as { bufferSize?: number }).bufferSize || 0;
+          while ((dc && dc.bufferedAmount > 1048576) || peerBufferSize > 0) {
+            await new Promise((r) => setTimeout(r, 15));
+            if (cancelSendRef.current || connRef.current !== conn) break;
+          }
+
+          const buf = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+          conn.send({ t: 'c', d: buf } satisfies WireChunk);
+          fileSent += buf.byteLength;
+          sentTotal += buf.byteLength;
+
+          const nowSample = Date.now();
+          const dt = (nowSample - lastSampleTime) / 1000;
+          if (dt >= 0.25 || offset + CHUNK_SIZE >= file.size) {
+            const inst = dt > 0 ? (sentTotal - lastSampleBytes) / dt : 0;
+            smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.6 + inst * 0.4 : inst;
+            lastSampleTime = nowSample;
+            lastSampleBytes = sentTotal;
+
+            const remaining = Math.max(0, totalBytes - sentTotal);
+            const eta = smoothedSpeed > 100 ? remaining / smoothedSpeed : null;
+
+            setActiveTransfer((prev) => {
+              if (!prev || prev.id !== transferId) return prev;
+              return {
+                ...prev,
+                transferredBytes: Math.min(totalBytes, sentTotal),
+                speedBytesPerSec: smoothedSpeed,
+                etaSeconds: eta,
+                files: prev.files.map((f, idx) =>
+                  idx === i ? { ...f, transferred: Math.min(f.size, fileSent), status: 'active' } : f
+                ),
+              };
+            });
+          }
+        }
+
+        conn.send({ t: 'eof' } satisfies WireEof);
+        const histId = makeId('hist');
+        registerBlob(histId, file);
+        sentIds.push(histId);
+
+        appendHistory([
+          {
+            id: histId,
+            direction: 'sent',
+            fileName: file.name,
+            fileSize: file.size,
+            fileType: file.type || 'application/octet-stream',
+            category: categorizeFile(file.name, file.type).category,
+            timestamp: Date.now(),
+            status: 'success',
+            peerCode: code,
+            peerName,
+            canResend: true,
+          },
+        ]);
+
+        setActiveTransfer((prev) => {
+          if (!prev || prev.id !== transferId) return prev;
+          return {
+            ...prev,
+            files: prev.files.map((f, idx) =>
+              idx === i ? { ...f, transferred: f.size, status: 'done' } : f
+            ),
+          };
+        });
+      }
+
+      appendMessage({
+        id: makeId('msg'),
+        direction: 'sent',
+        kind: 'file',
+        historyIds: sentIds,
+        timestamp: Date.now(),
+        peerCode: code,
+        peerName,
+      });
+
+      setActiveTransfer(null);
+      notify(`اكتمل إرسال ${files.length} ملف`, {
+        description: `إلى ${peerName}`,
+        tone: 'success',
+        sound: 'complete',
+        browser: true,
+      });
+    },
+    [appendHistory, appendMessage, connectedCode, getDeviceDisplayName, notify, registerBlob]
+  );
+
+  const cancelTransfer = useCallback(() => {
+    cancelSendRef.current = true;
+    const active = activeTransfer;
+    if (!active) return;
+
+    if (active.waitingApproval) {
+      const resolver = pendingRepliesRef.current[active.id];
+      if (resolver) resolver(false);
+      delete pendingRepliesRef.current[active.id];
+      connRef.current?.send({ t: 'cancel' } satisfies WireCancel);
+      setActiveTransfer(null);
+      return;
+    }
+
+    if (active.direction === 'receive' && incomingRef.current) {
+      const inc = incomingRef.current;
+      connRef.current?.send({ t: 'cancel' } satisfies WireCancel);
+      const cancelledEntries: TransferHistoryEntry[] = inc.files
+        .slice(inc.currentIndex)
+        .map((f) => ({
+          id: makeId('hist'),
+          direction: 'received',
+          fileName: f.name,
+          fileSize: f.size,
+          fileType: f.type,
+          category: categorizeFile(f.name, f.type).category,
+          timestamp: Date.now(),
+          status: 'cancelled',
+          peerCode: inc.peerCode,
+          peerName: inc.peerName,
+          canResend: false,
+        }));
+      if (cancelledEntries.length) appendHistory(cancelledEntries);
+      incomingRef.current = null;
+      setActiveTransfer(null);
+      notify('تم إلغاء الاستلام', { tone: 'warning', sound: 'reject' });
+    }
+  }, [activeTransfer, appendHistory, notify]);
+
+  const sendText = useCallback(
+    (rawText: string, kind: 'chat' | 'clipboard' = 'chat') => {
+      const text = rawText.trim();
+      if (!text) return false;
+      const conn = connRef.current;
+      const code = connectedCode;
+      if (!conn || !code) {
+        notify('اتصل بجهاز أولاً قبل الإرسال', { tone: 'warning' });
+        return false;
+      }
+
+      const id = makeId('msg');
+      const ts = Date.now();
+      conn.send({ t: 'txt', id, v: text, kind, ts } satisfies WireTxt);
+      appendMessage({
+        id,
+        direction: 'sent',
+        kind,
+        text,
+        timestamp: ts,
+        peerCode: code,
+        peerName: getDeviceDisplayName(code),
+      });
+
+      if (kind === 'clipboard') {
+        notify('تم إرسال نص الحافظة', { tone: 'success' });
+      }
+      return true;
+    },
+    [appendMessage, connectedCode, getDeviceDisplayName, notify]
+  );
+
+  const pasteAndSendClipboard = useCallback(async () => {
+    if (!connectedCode) {
+      notify('اتصل بجهاز أولاً', { tone: 'warning' });
+      return false;
+    }
+    if (!navigator.clipboard?.readText) {
+      notify('قراءة الحافظة التلقائية غير مدعومة في هذا المتصفح', {
+        description: 'الصق النص يدوياً في خانة الإرسال السريع',
+        tone: 'warning',
+      });
+      return false;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        notify('الحافظة فارغة حالياً', { tone: 'info' });
+        return false;
+      }
+      return sendText(text, 'clipboard');
+    } catch {
+      notify('تعذّر قراءة الحافظة تلقائياً', {
+        description: 'اسمح بالوصول للحافظة أو الصق النص يدوياً في حقل الإرسال',
+        tone: 'warning',
+      });
+      return false;
+    }
+  }, [connectedCode, notify, sendText]);
+
+  const copyText = useCallback(
+    async (text: string, label = 'تم النسخ إلى الحافظة') => {
+      try {
+        await navigator.clipboard.writeText(text);
+        notify(label, { tone: 'success' });
+      } catch {
+        notify('تعذّر النسخ التلقائي', { tone: 'warning' });
+      }
+    },
+    [notify]
+  );
+
+  const saveHistoryFile = useCallback(
+    async (entry: TransferHistoryEntry) => {
+      const blob = blobMapRef.current.get(entry.id);
+      if (!blob) {
+        notify('الملف غير متاح للحفظ من جلسة سابقة', { tone: 'warning' });
+        return;
+      }
+      const { isIOS } = detectDefaultDevice();
+      const file = new File([blob], entry.fileName, {
+        type: entry.fileType || blob.type || 'application/octet-stream',
+      });
+
+      if (isIOS && navigator.canShare && navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file] });
+          return;
+        } catch (err) {
+          if ((err as { name?: string })?.name === 'AbortError') return;
+        }
+      }
+
+      const url = getBlobUrl(entry.id) || URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = entry.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    },
+    [getBlobUrl, notify]
+  );
+
+  const resendHistoryFile = useCallback(
+    async (entry: TransferHistoryEntry) => {
+      const blob = blobMapRef.current.get(entry.id);
+      if (!blob) {
+        notify('الملف غير متوفر في الذاكرة لإعادة الإرسال', {
+          description: 'اختر الملف من جهازك لإرساله مجدداً',
+          tone: 'warning',
+        });
+        return;
+      }
+      const file = new File([blob], entry.fileName, {
+        type: entry.fileType || blob.type || 'application/octet-stream',
+      });
+      await sendFiles([file]);
+    },
+    [notify, sendFiles]
+  );
+
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...patch };
+        if (
+          (patch.deviceName !== undefined || patch.deviceKind !== undefined) &&
+          connRef.current
+        ) {
+          try {
+            connRef.current.send({
+              t: 'hi',
+              name: next.deviceName,
+              deviceKind: next.deviceKind,
+            } satisfies WireHi);
+          } catch {
+            // ignore
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const renameTrustedDevice = useCallback((code: string, customName: string) => {
+    setTrustedDevices((prev) => {
+      const existing = prev[code];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [code]: {
+          ...existing,
+          customName: customName.trim() || undefined,
+        },
+      };
+    });
+  }, []);
+
+  const removeTrustedDevice = useCallback((code: string) => {
+    setTrustedDevices((prev) => {
+      const next = { ...prev };
+      delete next[code];
+      return next;
+    });
+  }, []);
+
+  const clearHistory = useCallback(() => {
+    setHistory([]);
+    notify('تم مسح سجل العمليات', { tone: 'info' });
+  }, [notify]);
+
+  const clearMessages = useCallback(() => {
+    setMessages([]);
+    notify('تم مسح سجل المحادثة', { tone: 'info' });
+  }, [notify]);
+
+  const hasFileBlob = useCallback((historyId: string) => {
+    return blobMapRef.current.has(historyId);
+  }, []);
+
+  return {
+    myCode,
+    settings,
+    updateSettings,
+    trustedDevices,
+    renameTrustedDevice,
+    removeTrustedDevice,
+    history,
+    clearHistory,
+    messages,
+    clearMessages,
+    connectionState,
+    statusMessage,
+    connectedCode,
+    getDeviceDisplayName,
+    connectTo,
+    disconnectPeer,
+    activeTransfer,
+    cancelTransfer,
+    incomingOffer,
+    respondToOffer,
+    sendFiles,
+    sendText,
+    pasteAndSendClipboard,
+    copyText,
+    saveHistoryFile,
+    resendHistoryFile,
+    getBlob,
+    getBlobUrl,
+    hasFileBlob,
+    toasts,
+    dismissToast,
+    notify,
+  };
+}
