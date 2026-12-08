@@ -15,6 +15,23 @@ function getContext(): AudioContext | null {
   return audioCtx;
 }
 
+if (typeof window !== 'undefined') {
+  const unlock = () => {
+    try {
+      const ctx = getContext();
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+    window.removeEventListener('touchstart', unlock);
+    window.removeEventListener('pointerdown', unlock);
+  };
+  window.addEventListener('touchstart', unlock, { passive: true, once: true });
+  window.addEventListener('pointerdown', unlock, { passive: true, once: true });
+}
+
 function playTone(
   ctx: AudioContext,
   freq: number,

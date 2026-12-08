@@ -5,6 +5,7 @@ import {
   Copy,
   Link2,
   Pencil,
+  RefreshCw,
   Send,
   Trash2,
   Unplug,
@@ -12,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ConnectionState, DeviceKind, TrustedDevice } from '../types';
-import { formatDateTime } from '../utils/format';
+import { formatDateTime, normalizeDigits } from '../utils/format';
 import { DeviceIcon, deviceKindLabel } from './DeviceIcon';
 
 interface PairingPanelProps {
@@ -26,6 +27,8 @@ interface PairingPanelProps {
   statusMessage: string;
   onConnectTo: (code: string) => void;
   onDisconnect: () => void;
+  onReconnect: () => void;
+  onRegenerateCode: () => void;
   onRenameDevice: (code: string, customName: string) => void;
   onRemoveDevice: (code: string) => void;
   onCopyCode: () => void;
@@ -44,6 +47,8 @@ export function PairingPanel({
   statusMessage,
   onConnectTo,
   onDisconnect,
+  onReconnect,
+  onRegenerateCode,
   onRenameDevice,
   onRemoveDevice,
   onCopyCode,
@@ -180,6 +185,26 @@ export function PairingPanel({
             </p>
           </div>
         </div>
+
+        {!isConnected && connectionState === 'error' && (
+          <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onReconnect}
+              className="min-h-[34px] px-3 py-1 rounded-lg bg-teal-600 text-white dark:bg-teal-400 dark:text-slate-950 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>إعادة الاتصال</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRegenerateCode}
+              className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200"
+            >
+              توليد رمز جديد
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Fast One-Tap Pairing & Saved Devices */}
@@ -202,7 +227,7 @@ export function PairingPanel({
             inputMode="numeric"
             maxLength={6}
             value={targetCode}
-            onChange={(e) => setTargetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            onChange={(e) => setTargetCode(normalizeDigits(e.target.value).slice(0, 6))}
             placeholder="أدخل رمز الجهاز (6 أرقام)"
             aria-label="رمز الجهاز الآخر"
             className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B1422] text-slate-900 dark:text-slate-100 text-center font-mono-tabular tracking-[0.2em] text-sm placeholder:tracking-normal placeholder:font-sans focus:outline-none focus:ring-2 focus:ring-teal-500"

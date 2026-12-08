@@ -104,6 +104,8 @@ export function App() {
                   unreadOrMessageCount={ms.messages.length}
                   onConnectTo={ms.connectTo}
                   onDisconnect={ms.disconnectPeer}
+                  onReconnect={ms.reconnectServer}
+                  onRegenerateCode={ms.regenerateCode}
                   onCancelTransfer={ms.cancelTransfer}
                   onCopyCode={handleCopyMyCode}
                   onSendFiles={ms.sendFiles}
@@ -160,6 +162,8 @@ export function App() {
                   statusMessage={ms.statusMessage}
                   onConnectTo={ms.connectTo}
                   onDisconnect={ms.disconnectPeer}
+                  onReconnect={ms.reconnectServer}
+                  onRegenerateCode={ms.regenerateCode}
                   onRenameDevice={ms.renameTrustedDevice}
                   onRemoveDevice={ms.removeTrustedDevice}
                   onCopyCode={handleCopyMyCode}
@@ -217,6 +221,8 @@ export function App() {
                   setActiveTab('transfer');
                 }}
                 onDisconnect={ms.disconnectPeer}
+                onReconnect={ms.reconnectServer}
+                onRegenerateCode={ms.regenerateCode}
                 onRenameDevice={ms.renameTrustedDevice}
                 onRemoveDevice={ms.removeTrustedDevice}
                 onCopyCode={handleCopyMyCode}

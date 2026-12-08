@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mysend-v4';
+const CACHE_NAME = 'mysend-v5';
 const PRECACHE = ['./manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {

@@ -8,6 +8,7 @@ import {
   ImagePlus,
   Link2,
   MessageSquare,
+  RefreshCw,
   Unplug,
 } from 'lucide-react';
 import type {
@@ -16,6 +17,7 @@ import type {
   DeviceKind,
   TrustedDevice,
 } from '../types';
+import { normalizeDigits } from '../utils/format';
 import { ActiveTransferPanel } from './ActiveTransferPanel';
 import { DeviceIcon, deviceKindLabel } from './DeviceIcon';
 
@@ -32,6 +34,8 @@ interface MobileSendHubProps {
   unreadOrMessageCount: number;
   onConnectTo: (code: string) => void;
   onDisconnect: () => void;
+  onReconnect: () => void;
+  onRegenerateCode: () => void;
   onCancelTransfer: () => void;
   onCopyCode: () => void;
   onSendFiles: (files: FileList | File[]) => void;
@@ -53,6 +57,8 @@ export function MobileSendHub({
   unreadOrMessageCount,
   onConnectTo,
   onDisconnect,
+  onReconnect,
+  onRegenerateCode,
   onCancelTransfer,
   onCopyCode,
   onSendFiles,
@@ -90,20 +96,22 @@ export function MobileSendHub({
         type="file"
         accept="image/*,video/*"
         multiple
-        className="sr-only"
+        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
         onChange={(e) => {
-          if (e.target.files?.length) onSendFiles(e.target.files);
+          const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
+          if (picked.length) onSendFiles(picked);
         }}
       />
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        className="sr-only"
+        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
         onChange={(e) => {
-          if (e.target.files?.length) onSendFiles(e.target.files);
+          const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
+          if (picked.length) onSendFiles(picked);
         }}
       />
 
@@ -164,6 +172,32 @@ export function MobileSendHub({
               <Unplug className="w-3.5 h-3.5" aria-hidden="true" />
               <span>قطع</span>
             </button>
+          </div>
+        )}
+
+        {/* Recovery Actions when iOS Safari / Signaling Errors Occur */}
+        {!isConnected && connectionState === 'error' && (
+          <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-rose-600 dark:text-rose-400 font-medium">
+              {statusMessage}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onReconnect}
+                className="min-h-[34px] px-3 py-1 rounded-lg bg-teal-600 text-white dark:bg-teal-400 dark:text-slate-950 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>إعادة المحاولة</span>
+              </button>
+              <button
+                type="button"
+                onClick={onRegenerateCode}
+                className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium whitespace-nowrap"
+              >
+                رمز جديد
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -308,7 +342,7 @@ export function MobileSendHub({
             inputMode="numeric"
             maxLength={6}
             value={targetCode}
-            onChange={(e) => setTargetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            onChange={(e) => setTargetCode(normalizeDigits(e.target.value).slice(0, 6))}
             placeholder="رمز جهاز جديد (6 أرقام)"
             aria-label="رمز الجهاز الآخر"
             dir="ltr"

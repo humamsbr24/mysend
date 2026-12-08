@@ -12,7 +12,7 @@ import type {
   TransferHistoryEntry,
   TrustedDevice,
 } from '../types';
-import { categorizeFile, detectDefaultDevice } from '../utils/format';
+import { categorizeFile, detectDefaultDevice, normalizeDigits } from '../utils/format';
 import { playNotificationSound, type SoundKind } from '../utils/sound';
 
 const PEER_PREFIX = 'mysend-v1-';
@@ -208,7 +208,8 @@ function makeId(prefix = 'id'): string {
 }
 
 export function useMySend() {
-  const [myCode] = useState<string>(() => getOrCreateMyCode());
+  const [myCode, setMyCode] = useState<string>(() => getOrCreateMyCode());
+  const [peerNonce, setPeerNonce] = useState<number>(0);
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [trustedDevices, setTrustedDevices] = useState<Record<string, TrustedDevice>>(() =>
     loadTrustedDevices()
@@ -225,6 +226,10 @@ export function useMySend() {
 
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
+  const pendingConnRef = useRef<DataConnection | null>(null);
+  const pendingConnectCodeRef = useRef<string | null>(null);
+  const connectTimeoutRef = useRef<number | null>(null);
+  const unavailableRetriesRef = useRef<number>(0);
   const settingsRef = useRef(settings);
   const trustedRef = useRef(trustedDevices);
   const incomingRef = useRef<IncomingTransferRuntime | null>(null);
@@ -258,8 +263,14 @@ export function useMySend() {
     applyTheme();
     if (settings.theme === 'auto') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      mq.addEventListener('change', applyTheme);
-      return () => mq.removeEventListener('change', applyTheme);
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', applyTheme);
+        return () => mq.removeEventListener('change', applyTheme);
+      }
+      if (typeof mq.addListener === 'function') {
+        mq.addListener(applyTheme);
+        return () => mq.removeListener(applyTheme);
+      }
     }
   }, [settings]);
 
@@ -668,11 +679,46 @@ export function useMySend() {
     [appendHistory, appendMessage, getDeviceDisplayName, notify, registerBlob, startReceiving]
   );
 
+  const clearConnectTimeout = useCallback(() => {
+    if (connectTimeoutRef.current !== null) {
+      window.clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+  }, []);
+
   const setupConnection = useCallback(
     (conn: DataConnection) => {
       const code = conn.peer.startsWith(PEER_PREFIX) ? conn.peer.slice(PEER_PREFIX.length) : conn.peer;
 
+      const handleFailOrClose = (reasonMsg: string) => {
+        if (pendingConnRef.current === conn) {
+          pendingConnRef.current = null;
+          clearConnectTimeout();
+        }
+        if (connRef.current === conn) {
+          connRef.current = null;
+          setConnectedCode(null);
+          setConnectionState(peerRef.current?.open ? 'ready' : 'reconnecting');
+          setStatusMessage('انقطع الاتصال · جاهز لإعادة الربط');
+          if (incomingRef.current) {
+            incomingRef.current = null;
+            setActiveTransfer(null);
+          }
+          cancelSendRef.current = true;
+          Object.values(pendingRepliesRef.current).forEach((fn) => fn(false));
+          pendingRepliesRef.current = {};
+          notify('انقطع الاتصال بالجهاز الآخر', { tone: 'warning' });
+        } else if (!connRef.current) {
+          setConnectionState(peerRef.current?.open ? 'ready' : 'error');
+          setStatusMessage(reasonMsg);
+        }
+      };
+
       conn.on('open', () => {
+        clearConnectTimeout();
+        if (pendingConnRef.current === conn) {
+          pendingConnRef.current = null;
+        }
         if (connRef.current && connRef.current !== conn) {
           try {
             connRef.current.close();
@@ -686,11 +732,15 @@ export function useMySend() {
         const displayName = getDeviceDisplayName(code);
         setStatusMessage(`متصل بـ ${displayName}`);
 
-        conn.send({
-          t: 'hi',
-          name: settingsRef.current.deviceName,
-          deviceKind: settingsRef.current.deviceKind,
-        } satisfies WireHi);
+        try {
+          conn.send({
+            t: 'hi',
+            name: settingsRef.current.deviceName,
+            deviceKind: settingsRef.current.deviceKind,
+          } satisfies WireHi);
+        } catch {
+          // ignore
+        }
 
         notify(`تم الاتصال بـ ${displayName}`, {
           tone: 'success',
@@ -701,42 +751,92 @@ export function useMySend() {
       conn.on('data', (d) => handlePacket(conn, d));
 
       conn.on('close', () => {
-        if (connRef.current === conn) {
-          connRef.current = null;
-          setConnectedCode(null);
-          setConnectionState('ready');
-          setStatusMessage('انقطع الاتصال · جاهز لإعادة الربط');
-          if (incomingRef.current) {
-            incomingRef.current = null;
-            setActiveTransfer(null);
-          }
-          cancelSendRef.current = true;
-          Object.values(pendingRepliesRef.current).forEach((fn) => fn(false));
-          pendingRepliesRef.current = {};
-          notify('انقطع الاتصال بالجهاز الآخر', { tone: 'warning' });
-        }
+        handleFailOrClose('انقطع الاتصال · جاهز لإعادة الربط');
       });
 
       conn.on('error', () => {
-        if (connRef.current !== conn) {
-          setConnectionState('ready');
-          setStatusMessage('تعذّر إتمام الاتصال بالجهاز');
+        handleFailOrClose('تعذّر إتمام الاتصال بالجهاز');
+      });
+
+      conn.on('iceStateChanged', (state: RTCIceConnectionState) => {
+        if (state === 'failed' || state === 'closed') {
+          if (!conn.open) {
+            try {
+              conn.close();
+            } catch {
+              // ignore
+            }
+            handleFailOrClose('تعذّر الربط المباشر · تأكد أن الجهازين متصلان بالإنترنت');
+          }
         }
       });
     },
-    [getDeviceDisplayName, handlePacket, notify]
+    [clearConnectTimeout, getDeviceDisplayName, handlePacket, notify]
   );
 
-  // Initialize PeerJS safely
+  const dialPeer = useCallback(
+    (peer: Peer, code: string) => {
+      clearConnectTimeout();
+      if (pendingConnRef.current) {
+        try {
+          pendingConnRef.current.close();
+        } catch {
+          // ignore
+        }
+        pendingConnRef.current = null;
+      }
+
+      setConnectionState('connecting');
+      setStatusMessage(`جارٍ الاتصال بـ ${getDeviceDisplayName(code)}…`);
+
+      const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
+      pendingConnRef.current = conn;
+      setupConnection(conn);
+
+      connectTimeoutRef.current = window.setTimeout(() => {
+        if (pendingConnRef.current === conn && !conn.open) {
+          pendingConnRef.current = null;
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          if (!connRef.current) {
+            setConnectionState(peerRef.current?.open ? 'ready' : 'error');
+            setStatusMessage('انتهت مهلة الاتصال · تأكد من فتح MySend على الجهاز الآخر');
+            notify('انتهت مهلة الاتصال', {
+              description: 'تأكد من فتح الصفحة على الجهاز الآخر وبقاء الشاشة مضاءة ثم أعد المحاولة.',
+              tone: 'warning',
+            });
+          }
+        }
+      }, 15000);
+    },
+    [clearConnectTimeout, getDeviceDisplayName, notify, setupConnection]
+  );
+
+  // Initialize PeerJS safely with iOS Safari / mobile resilience
   useEffect(() => {
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let unavailableTimer: number | null = null;
     let peer: Peer;
+
+    setConnectionState(connRef.current?.open ? 'connected' : 'initializing');
+    if (!connRef.current?.open) {
+      setStatusMessage('جارٍ الاتصال بخادم التعارف…');
+    }
+
     try {
       peer = new Peer(`${PEER_PREFIX}${myCode}`, {
         config: {
           iceServers: [
             { urls: 'stun:stun.l.google.com:19302' },
             { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' },
           ],
+          iceCandidatePoolSize: 4,
         },
       });
     } catch {
@@ -747,70 +847,188 @@ export function useMySend() {
     peerRef.current = peer;
 
     peer.on('open', () => {
-      if (connRef.current) {
+      if (disposed) return;
+      unavailableRetriesRef.current = 0;
+      if (connRef.current?.open) {
         setConnectionState('connected');
       } else {
         setConnectionState('ready');
         setStatusMessage('جاهز للاتصال');
+        const queuedCode = pendingConnectCodeRef.current;
+        if (queuedCode) {
+          pendingConnectCodeRef.current = null;
+          dialPeer(peer, queuedCode);
+        }
       }
     });
 
     peer.on('connection', (conn) => setupConnection(conn));
 
     peer.on('disconnected', () => {
-      setConnectionState('reconnecting');
-      setStatusMessage('إعادة الاتصال بخادم التعارف…');
-      window.setTimeout(() => {
-        if (peer.disconnected && !peer.destroyed) {
-          peer.reconnect();
+      if (disposed) return;
+      // Preserve active P2P transfer state on iPhone when Safari briefly suspends signaling WebSocket
+      if (!connRef.current?.open) {
+        setConnectionState('reconnecting');
+        setStatusMessage('إعادة الاتصال بخادم التعارف…');
+      }
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      reconnectTimer = window.setTimeout(() => {
+        if (!disposed && peer.disconnected && !peer.destroyed) {
+          try {
+            peer.reconnect();
+          } catch {
+            // ignore
+          }
         }
-      }, 2000);
+      }, 1200);
     });
 
     peer.on('error', (err) => {
+      if (disposed) return;
       const type = (err as { type?: string })?.type;
       if (type === 'peer-unavailable') {
-        setConnectionState(connRef.current ? 'connected' : 'ready');
+        clearConnectTimeout();
+        if (pendingConnRef.current) {
+          try {
+            pendingConnRef.current.close();
+          } catch {
+            // ignore
+          }
+          pendingConnRef.current = null;
+        }
+        setConnectionState(connRef.current?.open ? 'connected' : 'ready');
         setStatusMessage('الجهاز الآخر غير متاح حالياً');
         notify('الجهاز غير متاح', {
           description: 'تأكد من فتح MySend على الجهاز الآخر ثم اضغط اتصال.',
           tone: 'warning',
         });
       } else if (type === 'unavailable-id') {
-        setConnectionState('error');
-        setStatusMessage('MySend مفتوح في نافذة أخرى على هذا الجهاز');
-      } else if (type === 'network' || type === 'server-error') {
-        setConnectionState('error');
-        setStatusMessage('تعذّر الاتصال بخادم التعارف (تحقق من الإنترنت)');
+        // On iOS Safari reloads, the signaling server may hold the old session briefly
+        if (unavailableRetriesRef.current < 2) {
+          unavailableRetriesRef.current += 1;
+          setConnectionState('reconnecting');
+          setStatusMessage('جارٍ تحرير رمز الجهاز وإعادة الربط…');
+          if (unavailableTimer !== null) window.clearTimeout(unavailableTimer);
+          unavailableTimer = window.setTimeout(() => {
+            if (!disposed) {
+              setPeerNonce((n) => n + 1);
+            }
+          }, 2200);
+        } else {
+          setConnectionState('error');
+          setStatusMessage('الرمز مستخدم حالياً · اضغط «رمز جديد» أو «إعادة المحاولة»');
+        }
+      } else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') {
+        if (!connRef.current?.open) {
+          setConnectionState('error');
+          setStatusMessage('تعذّر الاتصال بخادم التعارف (تحقق من الإنترنت)');
+        }
       } else {
-        setConnectionState(connRef.current ? 'connected' : 'ready');
+        setConnectionState(connRef.current?.open ? 'connected' : 'ready');
         setStatusMessage(`حدث خطأ في الاتصال (${type || 'غير معروف'})`);
       }
     });
 
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible' && peer.disconnected && !peer.destroyed) {
-        peer.reconnect();
+    const wakeUpSignaling = () => {
+      if (disposed || peer.destroyed) return;
+      if (peer.disconnected) {
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
       }
     };
-    document.addEventListener('visibilitychange', onVisibility);
 
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        wakeUpSignaling();
+      }
+    };
+
+    const cleanupOnLeave = () => {
       try {
         connRef.current?.close();
       } catch {
         // ignore
       }
-      peer.destroy();
+      try {
+        peer.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', wakeUpSignaling);
+    window.addEventListener('focus', wakeUpSignaling);
+    window.addEventListener('online', wakeUpSignaling);
+    window.addEventListener('pagehide', cleanupOnLeave);
+    window.addEventListener('beforeunload', cleanupOnLeave);
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (unavailableTimer !== null) window.clearTimeout(unavailableTimer);
+      clearConnectTimeout();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', wakeUpSignaling);
+      window.removeEventListener('focus', wakeUpSignaling);
+      window.removeEventListener('online', wakeUpSignaling);
+      window.removeEventListener('pagehide', cleanupOnLeave);
+      window.removeEventListener('beforeunload', cleanupOnLeave);
+      try {
+        pendingConnRef.current?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        connRef.current?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        peer.destroy();
+      } catch {
+        // ignore
+      }
       peerRef.current = null;
       connRef.current = null;
+      pendingConnRef.current = null;
     };
-  }, [myCode, notify, setupConnection]);
+  }, [clearConnectTimeout, dialPeer, myCode, notify, peerNonce, setupConnection]);
+
+  const reconnectServer = useCallback(() => {
+    unavailableRetriesRef.current = 0;
+    const peer = peerRef.current;
+    if (peer && !peer.destroyed && peer.disconnected) {
+      setConnectionState('reconnecting');
+      setStatusMessage('جارٍ إعادة الاتصال بخادم التعارف…');
+      try {
+        peer.reconnect();
+        return;
+      } catch {
+        // fall through to full re-init
+      }
+    }
+    setPeerNonce((n) => n + 1);
+  }, []);
+
+  const regenerateCode = useCallback(() => {
+    unavailableRetriesRef.current = 0;
+    const nextCode = String(100000 + Math.floor(Math.random() * 900000));
+    try {
+      localStorage.setItem('ms_code', nextCode);
+    } catch {
+      // ignore
+    }
+    setMyCode(nextCode);
+    notify('تم إنشاء رمز جهاز جديد', { tone: 'info' });
+  }, [notify]);
 
   const connectTo = useCallback(
     (rawCode: string) => {
-      const code = rawCode.replace(/\D/g, '');
+      const code = normalizeDigits(rawCode);
       if (code.length !== 6) {
         notify('أدخل رمزاً من 6 أرقام', { tone: 'warning' });
         return;
@@ -820,16 +1038,29 @@ export function useMySend() {
         return;
       }
       const peer = peerRef.current;
-      if (!peer || peer.disconnected) {
-        notify('الاتصال بالخادم غير جاهز بعد', { tone: 'warning' });
+      if (!peer || peer.destroyed) {
+        pendingConnectCodeRef.current = code;
+        setConnectionState('connecting');
+        setStatusMessage('جارٍ تجهيز الاتصال بالخادم…');
+        setPeerNonce((n) => n + 1);
         return;
       }
-      setConnectionState('connecting');
-      setStatusMessage(`جارٍ الاتصال بـ ${getDeviceDisplayName(code)}…`);
-      const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
-      setupConnection(conn);
+      if (peer.disconnected || !peer.open) {
+        pendingConnectCodeRef.current = code;
+        setConnectionState('connecting');
+        setStatusMessage('إعادة ربط الخادم ثم الاتصال بالجهاز…');
+        if (peer.disconnected) {
+          try {
+            peer.reconnect();
+          } catch {
+            setPeerNonce((n) => n + 1);
+          }
+        }
+        return;
+      }
+      dialPeer(peer, code);
     },
-    [getDeviceDisplayName, myCode, notify, setupConnection]
+    [dialPeer, myCode, notify]
   );
 
   const disconnectPeer = useCallback(() => {
@@ -1064,7 +1295,7 @@ export function useMySend() {
 
           let sentChunk = false;
           for (let attempt = 0; attempt < 6; attempt++) {
-            if (cancelSendRef.current || connRef.current !== conn) break;
+            if (cancelSendRef.current || connRef.current !== conn || !conn.open) break;
             try {
               conn.send({ t: 'c', d: buf } satisfies WireChunk);
               sentChunk = true;
@@ -1275,11 +1506,35 @@ export function useMySend() {
   const copyText = useCallback(
     async (text: string, label = 'تم النسخ إلى الحافظة') => {
       try {
-        await navigator.clipboard.writeText(text);
-        notify(label, { tone: 'success' });
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          notify(label, { tone: 'success' });
+          return;
+        }
       } catch {
-        notify('تعذّر النسخ التلقائي', { tone: 'warning' });
+        // Fallback for iOS Safari when clipboard API rejects
       }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) {
+          notify(label, { tone: 'success' });
+          return;
+        }
+      } catch {
+        // ignore
+      }
+      notify('تعذّر النسخ التلقائي', { tone: 'warning' });
     },
     [notify]
   );
@@ -1411,6 +1666,8 @@ export function useMySend() {
     getDeviceDisplayName,
     connectTo,
     disconnectPeer,
+    reconnectServer,
+    regenerateCode,
     activeTransfer,
     cancelTransfer,
     incomingOffer,
