@@ -119,8 +119,10 @@ export function FilePreviewModal({
   onResend,
 }: FilePreviewModalProps) {
   const [textContent, setTextContent] = useState<string | null>(null);
+  const [videoError, setVideoError] = useState(false);
 
   useEffect(() => {
+    setVideoError(false);
     let active = true;
     if (!entry || !blob) {
       setTextContent(null);
@@ -198,12 +200,25 @@ export function FilePreviewModal({
           )}
 
           {meta.category === 'video' && (
-            <video
-              src={blobUrl}
-              controls
-              playsInline
-              className="max-w-full max-h-[65vh] rounded-xl bg-black"
-            />
+            videoError ? (
+              <div className="w-full max-w-md p-6 bg-white dark:bg-[#111D30] border border-slate-200 dark:border-slate-800 rounded-2xl text-center space-y-3">
+                <FileCategoryIcon category="video" fileName={entry.fileName} className="w-10 h-10 mx-auto" />
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                  تعذّر تشغيل معاينة الفيديو داخل المتصفح
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  بعض فيديوهات الآيفون (HEVC / MOV) تتطلب حفظ الملف أولاً لتشغيلها عبر مشغل الجهاز.
+                </p>
+              </div>
+            ) : (
+              <video
+                src={blobUrl}
+                controls
+                playsInline
+                onError={() => setVideoError(true)}
+                className="max-w-full max-h-[65vh] rounded-xl bg-black"
+              />
+            )
           )}
 
           {meta.category === 'audio' && (

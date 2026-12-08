@@ -69,6 +69,7 @@ export function TransferWorkspace({
   const [composerText, setComposerText] = useState('');
   const [streamFilter, setStreamFilter] = useState<'all' | 'text' | 'files'>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -103,7 +104,20 @@ export function TransferWorkspace({
           ref={fileInputRef}
           type="file"
           multiple
-          hidden
+          className="sr-only"
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              onSendFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+        <input
+          ref={mediaInputRef}
+          type="file"
+          accept="image/*,video/*"
+          multiple
+          className="sr-only"
           onChange={(e) => {
             if (e.target.files?.length) {
               onSendFiles(e.target.files);
@@ -120,22 +134,32 @@ export function TransferWorkspace({
               </div>
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  إرسال ملفات وصور إلى {connectedName}
+                  إرسال ملفات وصور وفيديو إلى {connectedName}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  اسحب الملفات وأفلتها في أي مكان بالصفحة أو اخترها مباشرة
+                  اسحب الملفات وأفلتها هنا أو اختر من معرض الصور والملفات
                 </p>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[48px] px-6 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-2"
-            >
-              <Paperclip className="w-4 h-4" aria-hidden="true" />
-              <span>اختيار ملفات وصور</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => mediaInputRef.current?.click()}
+                className="flex-1 sm:flex-initial min-h-[48px] px-5 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-2"
+              >
+                <UploadCloud className="w-4 h-4" aria-hidden="true" />
+                <span>صور وفيديو</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[48px] px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-1.5"
+              >
+                <Paperclip className="w-4 h-4" aria-hidden="true" />
+                <span>ملفات</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -344,6 +368,23 @@ export function TransferWorkspace({
                                   alt={entry.fileName}
                                   className={`w-full object-cover ${
                                     fileViewMode === 'grid' ? 'h-40' : 'max-h-60'
+                                  }`}
+                                />
+                              </button>
+                            )}
+                            {blobUrl && meta.category === 'video' && (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewFile(entry)}
+                                className="block w-full bg-slate-950 overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+                              >
+                                <video
+                                  src={blobUrl}
+                                  muted
+                                  playsInline
+                                  preload="metadata"
+                                  className={`w-full object-contain ${
+                                    fileViewMode === 'grid' ? 'h-40' : 'max-h-56'
                                   }`}
                                 />
                               </button>

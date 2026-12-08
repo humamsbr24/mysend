@@ -16,9 +16,22 @@ import { categorizeFile, detectDefaultDevice } from '../utils/format';
 import { playNotificationSound, type SoundKind } from '../utils/sound';
 
 const PEER_PREFIX = 'mysend-v1-';
-const CHUNK_SIZE = 64 * 1024;
+const CHUNK_SIZE = 15 * 1024;
+const MAX_BUFFERED_BYTES = 256 * 1024;
 const MAX_HISTORY = 150;
 const MAX_MESSAGES = 200;
+
+async function readFileSlice(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return await blob.arrayBuffer();
+  }
+  return await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error || new Error('File read failed'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
 
 interface WireHi {
   t: 'hi';
@@ -1018,15 +1031,66 @@ export function useMySend() {
             return;
           }
 
-          const dc = (conn as unknown as { dataChannel?: RTCDataChannel; bufferSize?: number }).dataChannel;
-          const peerBufferSize = (conn as unknown as { bufferSize?: number }).bufferSize || 0;
-          while ((dc && dc.bufferedAmount > 1048576) || peerBufferSize > 0) {
-            await new Promise((r) => setTimeout(r, 15));
+          const getPeerState = () =>
+            conn as unknown as { dataChannel?: RTCDataChannel; bufferSize?: number };
+
+          while (true) {
             if (cancelSendRef.current || connRef.current !== conn) break;
+            const { dataChannel: dc, bufferSize = 0 } = getPeerState();
+            const buffered = dc ? dc.bufferedAmount : 0;
+            if (buffered <= MAX_BUFFERED_BYTES && bufferSize === 0) break;
+            await new Promise((r) => setTimeout(r, 12));
           }
 
-          const buf = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
-          conn.send({ t: 'c', d: buf } satisfies WireChunk);
+          if (cancelSendRef.current || connRef.current !== conn) {
+            continue;
+          }
+
+          let buf: ArrayBuffer;
+          try {
+            buf = await readFileSlice(file.slice(offset, offset + CHUNK_SIZE));
+          } catch {
+            if (connRef.current === conn) {
+              conn.send({ t: 'cancel' } satisfies WireCancel);
+            }
+            setActiveTransfer(null);
+            notify('تعذّر قراءة الفيديو أو الملف من الجهاز', {
+              description: 'تأكد من تحميل الفيديو محلياً على الآيفون (ليس في iCloud فقط) ثم أعد المحاولة.',
+              tone: 'error',
+              sound: 'reject',
+            });
+            return;
+          }
+
+          let sentChunk = false;
+          for (let attempt = 0; attempt < 6; attempt++) {
+            if (cancelSendRef.current || connRef.current !== conn) break;
+            try {
+              conn.send({ t: 'c', d: buf } satisfies WireChunk);
+              sentChunk = true;
+              break;
+            } catch {
+              await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+            }
+          }
+
+          if (!sentChunk) {
+            if (connRef.current === conn) {
+              try {
+                conn.send({ t: 'cancel' } satisfies WireCancel);
+              } catch {
+                // ignore
+              }
+            }
+            setActiveTransfer(null);
+            notify('انقطع إرسال الفيديو بسبب امتلاء قناة النقل', {
+              description: 'تأكد من إبقاء الشاشة مفتوحة على الجهازين وحاول مجدداً.',
+              tone: 'error',
+              sound: 'reject',
+            });
+            return;
+          }
+
           fileSent += buf.byteLength;
           sentTotal += buf.byteLength;
 
