@@ -790,6 +790,12 @@ export function useMySend() {
       setStatusMessage(`جارٍ الاتصال بـ ${getDeviceDisplayName(code)}…`);
 
       const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
+      if (!conn) {
+        pendingConnectCodeRef.current = code;
+        setConnectionState('reconnecting');
+        setStatusMessage('إعادة ربط الخادم ثم الاتصال بالجهاز…');
+        return;
+      }
       pendingConnRef.current = conn;
       setupConnection(conn);
 
@@ -815,127 +821,34 @@ export function useMySend() {
     [clearConnectTimeout, getDeviceDisplayName, notify, setupConnection]
   );
 
-  // Initialize PeerJS safely with iOS Safari / mobile resilience
+  // Initialize PeerJS safely with StrictMode debounce and iOS Safari / mobile resilience
   useEffect(() => {
     let disposed = false;
+    let isStarting = true;
+    let hasFatalError = false;
+    let socketRetries = 0;
+    let initTimer: number | null = null;
     let reconnectTimer: number | null = null;
     let unavailableTimer: number | null = null;
-    let peer: Peer;
+    let peer: Peer | null = null;
 
     setConnectionState(connRef.current?.open ? 'connected' : 'initializing');
     if (!connRef.current?.open) {
       setStatusMessage('جارٍ الاتصال بخادم التعارف…');
     }
 
-    try {
-      peer = new Peer(`${PEER_PREFIX}${myCode}`, {
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' },
-          ],
-          iceCandidatePoolSize: 4,
-        },
-      });
-    } catch {
-      setConnectionState('error');
-      setStatusMessage('تعذّر تهيئة اتصال WebRTC في هذا المتصفح');
-      return;
-    }
-    peerRef.current = peer;
-
-    peer.on('open', () => {
-      if (disposed) return;
-      unavailableRetriesRef.current = 0;
-      if (connRef.current?.open) {
-        setConnectionState('connected');
-      } else {
-        setConnectionState('ready');
-        setStatusMessage('جاهز للاتصال');
-        const queuedCode = pendingConnectCodeRef.current;
-        if (queuedCode) {
-          pendingConnectCodeRef.current = null;
-          dialPeer(peer, queuedCode);
-        }
-      }
-    });
-
-    peer.on('connection', (conn) => setupConnection(conn));
-
-    peer.on('disconnected', () => {
-      if (disposed) return;
-      // Preserve active P2P transfer state on iPhone when Safari briefly suspends signaling WebSocket
-      if (!connRef.current?.open) {
-        setConnectionState('reconnecting');
-        setStatusMessage('إعادة الاتصال بخادم التعارف…');
-      }
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      reconnectTimer = window.setTimeout(() => {
-        if (!disposed && peer.disconnected && !peer.destroyed) {
-          try {
-            peer.reconnect();
-          } catch {
-            // ignore
-          }
-        }
-      }, 1200);
-    });
-
-    peer.on('error', (err) => {
-      if (disposed) return;
-      const type = (err as { type?: string })?.type;
-      if (type === 'peer-unavailable') {
-        clearConnectTimeout();
-        if (pendingConnRef.current) {
-          try {
-            pendingConnRef.current.close();
-          } catch {
-            // ignore
-          }
-          pendingConnRef.current = null;
-        }
-        setConnectionState(connRef.current?.open ? 'connected' : 'ready');
-        setStatusMessage('الجهاز الآخر غير متاح حالياً');
-        notify('الجهاز غير متاح', {
-          description: 'تأكد من فتح MySend على الجهاز الآخر ثم اضغط اتصال.',
-          tone: 'warning',
-        });
-      } else if (type === 'unavailable-id') {
-        // On iOS Safari reloads, the signaling server may hold the old session briefly
-        if (unavailableRetriesRef.current < 2) {
-          unavailableRetriesRef.current += 1;
-          setConnectionState('reconnecting');
-          setStatusMessage('جارٍ تحرير رمز الجهاز وإعادة الربط…');
-          if (unavailableTimer !== null) window.clearTimeout(unavailableTimer);
-          unavailableTimer = window.setTimeout(() => {
-            if (!disposed) {
-              setPeerNonce((n) => n + 1);
-            }
-          }, 2200);
-        } else {
-          setConnectionState('error');
-          setStatusMessage('الرمز مستخدم حالياً · اضغط «رمز جديد» أو «إعادة المحاولة»');
-        }
-      } else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') {
-        if (!connRef.current?.open) {
-          setConnectionState('error');
-          setStatusMessage('تعذّر الاتصال بخادم التعارف (تحقق من الإنترنت)');
-        }
-      } else {
-        setConnectionState(connRef.current?.open ? 'connected' : 'ready');
-        setStatusMessage(`حدث خطأ في الاتصال (${type || 'غير معروف'})`);
-      }
-    });
-
     const wakeUpSignaling = () => {
-      if (disposed || peer.destroyed) return;
-      if (peer.disconnected) {
+      if (disposed || isStarting) return;
+      const current = peerRef.current;
+      if (!current || current.destroyed) {
+        setPeerNonce((n) => n + 1);
+        return;
+      }
+      if (current.disconnected && !hasFatalError) {
         try {
-          peer.reconnect();
+          current.reconnect();
         } catch {
-          // ignore
+          setPeerNonce((n) => n + 1);
         }
       }
     };
@@ -946,14 +859,28 @@ export function useMySend() {
       }
     };
 
-    const cleanupOnLeave = () => {
+    const onPageHide = (e: PageTransitionEvent) => {
+      if (e.persisted) return;
       try {
         connRef.current?.close();
       } catch {
         // ignore
       }
       try {
-        peer.destroy();
+        peer?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const onBeforeUnload = () => {
+      try {
+        connRef.current?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        peer?.destroy();
       } catch {
         // ignore
       }
@@ -963,11 +890,137 @@ export function useMySend() {
     window.addEventListener('pageshow', wakeUpSignaling);
     window.addEventListener('focus', wakeUpSignaling);
     window.addEventListener('online', wakeUpSignaling);
-    window.addEventListener('pagehide', cleanupOnLeave);
-    window.addEventListener('beforeunload', cleanupOnLeave);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    initTimer = window.setTimeout(() => {
+      isStarting = false;
+      if (disposed) return;
+      try {
+        peer = new Peer(`${PEER_PREFIX}${myCode}`, {
+          config: {
+            iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun1.l.google.com:19302' },
+              { urls: 'stun:stun2.l.google.com:19302' },
+              { urls: 'stun:stun.cloudflare.com:3478' },
+            ],
+            iceCandidatePoolSize: 4,
+          },
+        });
+      } catch {
+        hasFatalError = true;
+        setConnectionState('error');
+        setStatusMessage('تعذّر تهيئة اتصال WebRTC في هذا المتصفح');
+        return;
+      }
+      peerRef.current = peer;
+
+      peer.on('open', () => {
+        if (disposed || !peer) return;
+        hasFatalError = false;
+        socketRetries = 0;
+        unavailableRetriesRef.current = 0;
+        clearConnectTimeout();
+        if (connRef.current?.open) {
+          setConnectionState('connected');
+        } else {
+          setConnectionState('ready');
+          setStatusMessage('جاهز للاتصال');
+          const queuedCode = pendingConnectCodeRef.current;
+          if (queuedCode) {
+            pendingConnectCodeRef.current = null;
+            dialPeer(peer, queuedCode);
+          }
+        }
+      });
+
+      peer.on('connection', (conn) => setupConnection(conn));
+
+      peer.on('disconnected', () => {
+        if (disposed || !peer || hasFatalError) return;
+        // Preserve active P2P transfer state on iPhone when Safari briefly suspends signaling WebSocket
+        if (!connRef.current?.open) {
+          setConnectionState('reconnecting');
+          setStatusMessage('إعادة الاتصال بخادم التعارف…');
+        }
+        if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+        reconnectTimer = window.setTimeout(() => {
+          if (!disposed && !hasFatalError && peer && peer.disconnected && !peer.destroyed) {
+            try {
+              peer.reconnect();
+            } catch {
+              // ignore
+            }
+          }
+        }, 1200);
+      });
+
+      peer.on('error', (err) => {
+        if (disposed) return;
+        const type = (err as { type?: string })?.type;
+        if (type === 'peer-unavailable') {
+          clearConnectTimeout();
+          if (pendingConnRef.current) {
+            try {
+              pendingConnRef.current.close();
+            } catch {
+              // ignore
+            }
+            pendingConnRef.current = null;
+          }
+          setConnectionState(connRef.current?.open ? 'connected' : 'ready');
+          setStatusMessage('الجهاز الآخر غير متاح حالياً');
+          notify('الجهاز غير متاح', {
+            description: 'تأكد من فتح MySend على الجهاز الآخر ثم اضغط اتصال.',
+            tone: 'warning',
+          });
+        } else if (type === 'unavailable-id') {
+          // On iOS Safari reloads, the signaling server may hold the old session briefly
+          if (unavailableRetriesRef.current < 2) {
+            unavailableRetriesRef.current += 1;
+            hasFatalError = false;
+            setConnectionState('reconnecting');
+            setStatusMessage('جارٍ تحرير رمز الجهاز وإعادة الربط…');
+            if (unavailableTimer !== null) window.clearTimeout(unavailableTimer);
+            unavailableTimer = window.setTimeout(() => {
+              if (!disposed) {
+                setPeerNonce((n) => n + 1);
+              }
+            }, 2200);
+          } else {
+            hasFatalError = true;
+            pendingConnectCodeRef.current = null;
+            clearConnectTimeout();
+            setConnectionState('error');
+            setStatusMessage('الرمز مستخدم حالياً · اضغط «رمز جديد» أو «إعادة المحاولة»');
+          }
+        } else if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') {
+          if (socketRetries < 2) {
+            socketRetries += 1;
+            if (!connRef.current?.open) {
+              setConnectionState('reconnecting');
+              setStatusMessage('إعادة الاتصال بخادم التعارف…');
+            }
+          } else {
+            hasFatalError = true;
+            pendingConnectCodeRef.current = null;
+            clearConnectTimeout();
+            if (!connRef.current?.open) {
+              setConnectionState('error');
+              setStatusMessage('تعذّر الاتصال بخادم التعارف (تحقق من الإنترنت)');
+            }
+          }
+        } else {
+          setConnectionState(connRef.current?.open ? 'connected' : 'ready');
+          setStatusMessage(`حدث خطأ في الاتصال (${type || 'غير معروف'})`);
+        }
+      });
+    }, 50);
 
     return () => {
       disposed = true;
+      if (initTimer !== null) window.clearTimeout(initTimer);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (unavailableTimer !== null) window.clearTimeout(unavailableTimer);
       clearConnectTimeout();
@@ -975,8 +1028,8 @@ export function useMySend() {
       window.removeEventListener('pageshow', wakeUpSignaling);
       window.removeEventListener('focus', wakeUpSignaling);
       window.removeEventListener('online', wakeUpSignaling);
-      window.removeEventListener('pagehide', cleanupOnLeave);
-      window.removeEventListener('beforeunload', cleanupOnLeave);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       try {
         pendingConnRef.current?.close();
       } catch {
@@ -988,7 +1041,7 @@ export function useMySend() {
         // ignore
       }
       try {
-        peer.destroy();
+        peer?.destroy();
       } catch {
         // ignore
       }
@@ -1037,11 +1090,25 @@ export function useMySend() {
         notify('لا يمكن الاتصال برمز نفس الجهاز', { tone: 'warning' });
         return;
       }
+
+      const scheduleSignalingTimeout = () => {
+        clearConnectTimeout();
+        connectTimeoutRef.current = window.setTimeout(() => {
+          if (pendingConnectCodeRef.current === code && !connRef.current) {
+            pendingConnectCodeRef.current = null;
+            setConnectionState('error');
+            setStatusMessage('تعذّر الوصول إلى خادم التعارف · تحقق من الإنترنت وأعد المحاولة');
+            notify('انتهت مهلة الربط بالخادم', { tone: 'warning' });
+          }
+        }, 12000);
+      };
+
       const peer = peerRef.current;
       if (!peer || peer.destroyed) {
         pendingConnectCodeRef.current = code;
         setConnectionState('connecting');
         setStatusMessage('جارٍ تجهيز الاتصال بالخادم…');
+        scheduleSignalingTimeout();
         setPeerNonce((n) => n + 1);
         return;
       }
@@ -1049,6 +1116,7 @@ export function useMySend() {
         pendingConnectCodeRef.current = code;
         setConnectionState('connecting');
         setStatusMessage('إعادة ربط الخادم ثم الاتصال بالجهاز…');
+        scheduleSignalingTimeout();
         if (peer.disconnected) {
           try {
             peer.reconnect();
@@ -1060,7 +1128,7 @@ export function useMySend() {
       }
       dialPeer(peer, code);
     },
-    [dialPeer, myCode, notify]
+    [clearConnectTimeout, dialPeer, myCode, notify]
   );
 
   const disconnectPeer = useCallback(() => {
@@ -1115,7 +1183,7 @@ export function useMySend() {
       if (!files.length) return;
       const conn = connRef.current;
       const code = connectedCode;
-      if (!conn || !code) {
+      if (!conn || !conn.open || !code) {
         notify('اتصل بجهاز أولاً قبل الإرسال', { tone: 'warning' });
         return;
       }
@@ -1149,15 +1217,21 @@ export function useMySend() {
         waitingApproval: true,
       });
 
-      conn.send({
-        t: 'offer',
-        id: transferId,
-        files: files.map((f) => ({
-          name: f.name,
-          size: f.size,
-          type: f.type || 'application/octet-stream',
-        })),
-      } satisfies WireOffer);
+      try {
+        conn.send({
+          t: 'offer',
+          id: transferId,
+          files: files.map((f) => ({
+            name: f.name,
+            size: f.size,
+            type: f.type || 'application/octet-stream',
+          })),
+        } satisfies WireOffer);
+      } catch {
+        setActiveTransfer(null);
+        notify('تعذّر بدء الإرسال · تأكد من بقاء الاتصال مفتوحاً', { tone: 'error' });
+        return;
+      }
 
       const accepted = await new Promise<boolean>((resolve) => {
         pendingRepliesRef.current[transferId] = resolve;
@@ -1189,6 +1263,12 @@ export function useMySend() {
           sound: 'reject',
           browser: true,
         });
+        return;
+      }
+
+      if (connRef.current !== conn || !conn.open) {
+        setActiveTransfer(null);
+        notify('انقطع الاتصال قبل بدء النقل', { tone: 'warning' });
         return;
       }
 
@@ -1351,7 +1431,18 @@ export function useMySend() {
           }
         }
 
-        conn.send({ t: 'eof' } satisfies WireEof);
+        if (connRef.current !== conn || !conn.open) {
+          setActiveTransfer(null);
+          notify('انقطع الاتصال أثناء النقل', { tone: 'warning', sound: 'reject' });
+          return;
+        }
+        try {
+          conn.send({ t: 'eof' } satisfies WireEof);
+        } catch {
+          setActiveTransfer(null);
+          notify('انقطع الاتصال أثناء إتمام الملف', { tone: 'warning', sound: 'reject' });
+          return;
+        }
         const histId = makeId('hist');
         registerBlob(histId, file);
         sentIds.push(histId);
@@ -1449,14 +1540,19 @@ export function useMySend() {
       if (!text) return false;
       const conn = connRef.current;
       const code = connectedCode;
-      if (!conn || !code) {
+      if (!conn || !conn.open || !code) {
         notify('اتصل بجهاز أولاً قبل الإرسال', { tone: 'warning' });
         return false;
       }
 
       const id = makeId('msg');
       const ts = Date.now();
-      conn.send({ t: 'txt', id, v: text, kind, ts } satisfies WireTxt);
+      try {
+        conn.send({ t: 'txt', id, v: text, kind, ts } satisfies WireTxt);
+      } catch {
+        notify('تعذّر إرسال الرسالة · تحقق من الاتصال', { tone: 'warning' });
+        return false;
+      }
       appendMessage({
         id,
         direction: 'sent',

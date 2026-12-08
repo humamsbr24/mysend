@@ -25,11 +25,17 @@ function githubPagesRootSync(): Plugin {
       const builtHtml = path.join(distDir, 'entry.html');
       if (!fs.existsSync(builtHtml)) return;
 
-      // Ensure dist/index.html exists for Express server.js
-      fs.copyFileSync(builtHtml, path.join(distDir, 'index.html'));
+      const html = fs
+        .readFileSync(builtHtml, 'utf8')
+        .replace('href="./assets/manifest.json"', 'href="./manifest.json"')
+        .replace('href="./assets/icon-192.png"', 'href="./icon-192.png"');
+
+      // Ensure dist/index.html and dist/entry.html point to root PWA assets
+      fs.writeFileSync(builtHtml, html);
+      fs.writeFileSync(path.join(distDir, 'index.html'), html);
 
       // Sync compiled index.html and assets/ to repository root for GitHub Pages (main / root)
-      fs.copyFileSync(builtHtml, path.resolve(__dirname, 'index.html'));
+      fs.writeFileSync(path.resolve(__dirname, 'index.html'), html);
 
       const distAssets = path.join(distDir, 'assets');
       const rootAssets = path.resolve(__dirname, 'assets');
@@ -39,7 +45,7 @@ function githubPagesRootSync(): Plugin {
       if (fs.existsSync(distAssets)) {
         fs.mkdirSync(rootAssets, { recursive: true });
         for (const item of fs.readdirSync(distAssets)) {
-          if (item === 'aistudio') continue;
+          if (item === 'aistudio' || item === 'manifest.json' || item === 'icon-192.png') continue;
           fs.cpSync(path.join(distAssets, item), path.join(rootAssets, item), { recursive: true });
         }
       }
@@ -62,6 +68,15 @@ export default defineConfig({
   build: {
     rollupOptions: {
       input: path.resolve(__dirname, 'entry.html'),
+      output: {
+        entryFileNames: 'assets/app.js',
+        chunkFileNames: 'assets/[name].js',
+        assetFileNames: (assetInfo) => {
+          const name = assetInfo.names?.[0] || assetInfo.name || '';
+          if (name.endsWith('.css')) return 'assets/app.css';
+          return 'assets/[name][extname]';
+        },
+      },
     },
   },
   server: {

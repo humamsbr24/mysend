@@ -28,6 +28,8 @@ export function App() {
     return map;
   }, [ms.history]);
 
+  const { sendFiles } = ms;
+
   // Global drag & drop support
   useEffect(() => {
     let dragCounter = 0;
@@ -53,7 +55,7 @@ export function App() {
       setIsDragging(false);
       if (e.dataTransfer?.files?.length) {
         setActiveTab('transfer');
-        ms.sendFiles(e.dataTransfer.files);
+        sendFiles(e.dataTransfer.files);
       }
     };
 
@@ -67,7 +69,7 @@ export function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [ms]);
+  }, [sendFiles]);
 
   const handleCopyMyCode = () => {
     ms.copyText(ms.myCode, 'تم نسخ رمز الجهاز');

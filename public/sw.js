@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mysend-v5';
+const CACHE_NAME = 'mysend-v6';
 const PRECACHE = ['./manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -32,7 +32,9 @@ self.addEventListener('fetch', (event) => {
   // Always fetch HTML documents fresh so users never get stuck on stale/broken cached index.html
   if (event.request.mode === 'navigate' || url.pathname.endsWith('.html')) {
     event.respondWith(
-      fetch(event.request, { cache: 'no-cache' }).catch(() => caches.match(event.request))
+      fetch(event.request, { cache: 'no-cache' }).catch(() =>
+        caches.match(event.request).then((cached) => cached || new Response('Offline', { status: 503 }))
+      )
     );
     return;
   }
@@ -46,6 +48,8 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() =>
+        caches.match(event.request).then((cached) => cached || new Response('', { status: 504 }))
+      )
   );
 });
