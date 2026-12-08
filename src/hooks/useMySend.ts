@@ -304,7 +304,7 @@ export function useMySend() {
         try {
           new Notification(title, {
             body: options.description,
-            icon: '/icon-192.png',
+            icon: './icon-192.png',
           });
         } catch {
           // ignore

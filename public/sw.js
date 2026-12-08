@@ -1,5 +1,5 @@
-const CACHE_NAME = 'mysend-v2';
-const PRECACHE = ['/', '/index.html', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+const CACHE_NAME = 'mysend-v3';
+const PRECACHE = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -20,7 +20,7 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/@') || url.pathname.startsWith('/src/') || url.pathname.startsWith('/node_modules/')) return;
+  if (url.pathname.includes('/@') || url.pathname.includes('/src/') || url.pathname.includes('/node_modules/')) return;
 
   event.respondWith(
     fetch(event.request)
