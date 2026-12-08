@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { UploadCloud } from 'lucide-react';
 import { ActiveTransferPanel } from './components/ActiveTransferPanel';
 import { HistoryView } from './components/HistoryView';
+import { MobileSendHub } from './components/MobileSendHub';
 import { FilePreviewModal, IncomingOfferModal, ToastStack } from './components/Modals';
 import { PairingPanel } from './components/PairingPanel';
 import { SettingsView } from './components/SettingsView';
@@ -85,100 +86,118 @@ export function App() {
       />
 
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-4 sm:py-6 pb-24 lg:pb-8">
-        {activeTab === 'transfer' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            <aside className="hidden lg:block lg:col-span-4 lg:sticky lg:top-22">
-              <PairingPanel
-                myCode={ms.myCode}
-                myDeviceName={ms.settings.deviceName}
-                myDeviceKind={ms.settings.deviceKind}
-                onUpdateMyName={(name) => ms.updateSettings({ deviceName: name })}
-                trustedDevices={ms.trustedDevices}
-                connectedCode={ms.connectedCode}
-                connectionState={ms.connectionState}
-                statusMessage={ms.statusMessage}
-                onConnectTo={ms.connectTo}
-                onDisconnect={ms.disconnectPeer}
-                onRenameDevice={ms.renameTrustedDevice}
-                onRemoveDevice={ms.removeTrustedDevice}
-                onCopyCode={handleCopyMyCode}
-                onPasteAndSend={ms.pasteAndSendClipboard}
-                onSendClipboardText={(text) => ms.sendText(text, 'clipboard')}
-              />
-            </aside>
-
-            <div className="lg:col-span-8 space-y-4">
-              {/* Mobile Quick-Connect Bar for 1-Tap Wi-Fi Pairing */}
-              {!isConnected && (
-                <div className="lg:hidden bg-white dark:bg-[#111D30] border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-                  <div className="flex items-center justify-between gap-2 mb-2.5">
-                    <div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">
-                        رمز هذا الجهاز ({ms.settings.deviceName})
-                      </div>
-                      <div
-                        dir="ltr"
-                        className="text-xl font-bold font-mono-tabular tracking-[0.18em] text-teal-600 dark:text-teal-400"
-                      >
-                        {ms.myCode.slice(0, 3)} {ms.myCode.slice(3)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('devices')}
-                      className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
-                    >
-                      إدخال رمز جديد
-                    </button>
-                  </div>
-
-                  {Object.keys(ms.trustedDevices).length > 0 && (
-                    <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 overflow-x-auto pb-0.5">
-                      {Object.values(ms.trustedDevices)
-                        .sort((a, b) => b.lastConnectedAt - a.lastConnectedAt)
-                        .map((dev) => (
-                          <button
-                            key={dev.code}
-                            type="button"
-                            onClick={() => ms.connectTo(dev.code)}
-                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0"
-                          >
-                            اتصال بـ {dev.customName?.trim() || dev.name}
-                          </button>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {ms.activeTransfer && (
-                <ActiveTransferPanel
-                  transfer={ms.activeTransfer}
-                  onCancel={ms.cancelTransfer}
+        {(activeTab === 'transfer' || activeTab === 'chat') && (
+          <>
+            {/* Mobile LocalSend-style Send Hub */}
+            {activeTab === 'transfer' && (
+              <div className="lg:hidden">
+                <MobileSendHub
+                  myCode={ms.myCode}
+                  myDeviceName={ms.settings.deviceName}
+                  myDeviceKind={ms.settings.deviceKind}
+                  trustedDevices={ms.trustedDevices}
+                  connectedCode={ms.connectedCode}
+                  connectedName={connectedName}
+                  connectionState={ms.connectionState}
+                  statusMessage={ms.statusMessage}
+                  activeTransfer={ms.activeTransfer}
+                  unreadOrMessageCount={ms.messages.length}
+                  onConnectTo={ms.connectTo}
+                  onDisconnect={ms.disconnectPeer}
+                  onCancelTransfer={ms.cancelTransfer}
+                  onCopyCode={handleCopyMyCode}
+                  onSendFiles={ms.sendFiles}
+                  onPasteAndSend={ms.pasteAndSendClipboard}
+                  onOpenChat={() => setActiveTab('chat')}
+                  onOpenSettings={() => setActiveTab('settings')}
                 />
-              )}
+              </div>
+            )}
 
-              <TransferWorkspace
-                isConnected={isConnected}
-                connectedName={connectedName}
-                messages={ms.messages}
-                historyById={historyById}
-                fileViewMode={ms.settings.fileViewMode}
-                onChangeViewMode={(mode) => ms.updateSettings({ fileViewMode: mode })}
-                onSendFiles={ms.sendFiles}
-                onSendMessage={(text, kind) => ms.sendText(text, kind)}
-                onPasteAndSend={ms.pasteAndSendClipboard}
-                onCopyText={ms.copyText}
-                onPreviewFile={(entry) => setPreviewEntry(entry)}
-                onSaveFile={ms.saveHistoryFile}
-                onResendFile={ms.resendHistoryFile}
-                onClearMessages={ms.clearMessages}
-                getBlobUrl={ms.getBlobUrl}
-                hasFileBlob={ms.hasFileBlob}
-                onJumpToDevices={() => setActiveTab('devices')}
-              />
+            {/* Mobile Dedicated Chat & Shared Files Tab */}
+            {activeTab === 'chat' && (
+              <div className="lg:hidden space-y-4">
+                {ms.activeTransfer && (
+                  <ActiveTransferPanel
+                    transfer={ms.activeTransfer}
+                    onCancel={ms.cancelTransfer}
+                  />
+                )}
+                <TransferWorkspace
+                  compactHeader
+                  isConnected={isConnected}
+                  connectedName={connectedName}
+                  messages={ms.messages}
+                  historyById={historyById}
+                  fileViewMode={ms.settings.fileViewMode}
+                  onChangeViewMode={(mode) => ms.updateSettings({ fileViewMode: mode })}
+                  onSendFiles={ms.sendFiles}
+                  onSendMessage={(text, kind) => ms.sendText(text, kind)}
+                  onPasteAndSend={ms.pasteAndSendClipboard}
+                  onCopyText={ms.copyText}
+                  onPreviewFile={(entry) => setPreviewEntry(entry)}
+                  onSaveFile={ms.saveHistoryFile}
+                  onResendFile={ms.resendHistoryFile}
+                  onClearMessages={ms.clearMessages}
+                  getBlobUrl={ms.getBlobUrl}
+                  hasFileBlob={ms.hasFileBlob}
+                  onJumpToDevices={() => setActiveTab('transfer')}
+                />
+              </div>
+            )}
+
+            {/* Desktop 2-Column Workspace */}
+            <div className="hidden lg:grid lg:grid-cols-12 gap-5 items-start">
+              <aside className="lg:col-span-4 lg:sticky lg:top-22">
+                <PairingPanel
+                  myCode={ms.myCode}
+                  myDeviceName={ms.settings.deviceName}
+                  myDeviceKind={ms.settings.deviceKind}
+                  onUpdateMyName={(name) => ms.updateSettings({ deviceName: name })}
+                  trustedDevices={ms.trustedDevices}
+                  connectedCode={ms.connectedCode}
+                  connectionState={ms.connectionState}
+                  statusMessage={ms.statusMessage}
+                  onConnectTo={ms.connectTo}
+                  onDisconnect={ms.disconnectPeer}
+                  onRenameDevice={ms.renameTrustedDevice}
+                  onRemoveDevice={ms.removeTrustedDevice}
+                  onCopyCode={handleCopyMyCode}
+                  onPasteAndSend={ms.pasteAndSendClipboard}
+                  onSendClipboardText={(text) => ms.sendText(text, 'clipboard')}
+                />
+              </aside>
+
+              <div className="lg:col-span-8 space-y-4">
+                {ms.activeTransfer && (
+                  <ActiveTransferPanel
+                    transfer={ms.activeTransfer}
+                    onCancel={ms.cancelTransfer}
+                  />
+                )}
+
+                <TransferWorkspace
+                  isConnected={isConnected}
+                  connectedName={connectedName}
+                  messages={ms.messages}
+                  historyById={historyById}
+                  fileViewMode={ms.settings.fileViewMode}
+                  onChangeViewMode={(mode) => ms.updateSettings({ fileViewMode: mode })}
+                  onSendFiles={ms.sendFiles}
+                  onSendMessage={(text, kind) => ms.sendText(text, kind)}
+                  onPasteAndSend={ms.pasteAndSendClipboard}
+                  onCopyText={ms.copyText}
+                  onPreviewFile={(entry) => setPreviewEntry(entry)}
+                  onSaveFile={ms.saveHistoryFile}
+                  onResendFile={ms.resendHistoryFile}
+                  onClearMessages={ms.clearMessages}
+                  getBlobUrl={ms.getBlobUrl}
+                  hasFileBlob={ms.hasFileBlob}
+                  onJumpToDevices={() => setActiveTab('devices')}
+                />
+              </div>
             </div>
-          </div>
+          </>
         )}
 
         {activeTab === 'devices' && (

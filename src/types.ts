@@ -95,6 +95,6 @@ export interface ToastItem {
   tone: 'info' | 'success' | 'warning' | 'error';
 }
 
-export type ActiveTab = 'transfer' | 'devices' | 'history' | 'settings';
+export type ActiveTab = 'transfer' | 'chat' | 'devices' | 'history' | 'settings';
 
 export type ConnectionState = 'initializing' | 'ready' | 'connecting' | 'connected' | 'reconnecting' | 'error';

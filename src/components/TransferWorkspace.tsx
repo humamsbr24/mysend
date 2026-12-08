@@ -45,6 +45,7 @@ interface TransferWorkspaceProps {
   getBlobUrl: (historyId: string) => string | undefined;
   hasFileBlob: (historyId: string) => boolean;
   onJumpToDevices: () => void;
+  compactHeader?: boolean;
 }
 
 export function TransferWorkspace({
@@ -65,6 +66,7 @@ export function TransferWorkspace({
   getBlobUrl,
   hasFileBlob,
   onJumpToDevices,
+  compactHeader = false,
 }: TransferWorkspaceProps) {
   const [composerText, setComposerText] = useState('');
   const [streamFilter, setStreamFilter] = useState<'all' | 'text' | 'files'>('all');
@@ -98,89 +100,91 @@ export function TransferWorkspace({
 
   return (
     <div className="space-y-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            onSendFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={mediaInputRef}
+        type="file"
+        accept="image/*,video/*"
+        multiple
+        className="sr-only"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            onSendFiles(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
       {/* Primary File Picker & Dropzone Card */}
-      <section className="bg-white dark:bg-[#111D30] border border-slate-200 dark:border-slate-800 rounded-2xl p-5">
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className="sr-only"
-          onChange={(e) => {
-            if (e.target.files?.length) {
-              onSendFiles(e.target.files);
-            }
-            e.target.value = '';
-          }}
-        />
-        <input
-          ref={mediaInputRef}
-          type="file"
-          accept="image/*,video/*"
-          multiple
-          className="sr-only"
-          onChange={(e) => {
-            if (e.target.files?.length) {
-              onSendFiles(e.target.files);
-            }
-            e.target.value = '';
-          }}
-        />
+        {!compactHeader && (
+          <section className="bg-white dark:bg-[#111D30] border border-slate-200 dark:border-slate-800 rounded-2xl p-5">
+            {isConnected ? (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200/70 dark:border-teal-800/70 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0">
+                    <UploadCloud className="w-6 h-6" aria-hidden="true" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      إرسال ملفات وصور وفيديو إلى {connectedName}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      اسحب الملفات وأفلتها هنا أو اختر من معرض الصور والملفات
+                    </p>
+                  </div>
+                </div>
 
-        {isConnected ? (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200/70 dark:border-teal-800/70 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0">
-                <UploadCloud className="w-6 h-6" aria-hidden="true" />
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => mediaInputRef.current?.click()}
+                    className="flex-1 sm:flex-initial min-h-[48px] px-5 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-2"
+                  >
+                    <UploadCloud className="w-4 h-4" aria-hidden="true" />
+                    <span>صور وفيديو</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[48px] px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-1.5"
+                  >
+                    <Paperclip className="w-4 h-4" aria-hidden="true" />
+                    <span>ملفات</span>
+                  </button>
+                </div>
               </div>
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  إرسال ملفات وصور وفيديو إلى {connectedName}
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  اسحب الملفات وأفلتها هنا أو اختر من معرض الصور والملفات
-                </p>
+            ) : (
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    ابدأ جلسة نقل مباشر على الشبكة المحلية
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                    افتح MySend على الآيفون والكمبيوتر، ثم اختر الجهاز من الأجهزة المحفوظة للاتصال بضغطة واحدة.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onJumpToDevices}
+                  className="lg:hidden min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-semibold whitespace-nowrap shrink-0"
+                >
+                  اختيار جهاز للاتصال
+                </button>
               </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => mediaInputRef.current?.click()}
-                className="flex-1 sm:flex-initial min-h-[48px] px-5 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-2"
-              >
-                <UploadCloud className="w-4 h-4" aria-hidden="true" />
-                <span>صور وفيديو</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="min-h-[48px] px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-sm transition-colors whitespace-nowrap flex items-center justify-center gap-1.5"
-              >
-                <Paperclip className="w-4 h-4" aria-hidden="true" />
-                <span>ملفات</span>
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                ابدأ جلسة نقل مباشر على الشبكة المحلية
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                افتح MySend على الآيفون والكمبيوتر، ثم اختر الجهاز من الأجهزة المحفوظة للاتصال بضغطة واحدة.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={onJumpToDevices}
-              className="lg:hidden min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-sm font-semibold whitespace-nowrap shrink-0"
-            >
-              اختيار جهاز للاتصال
-            </button>
-          </div>
+            )}
+          </section>
         )}
-      </section>
 
       {/* Structured Chat, Clipboard & Shared Files Stream */}
       <section className="bg-white dark:bg-[#111D30] border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col overflow-hidden">
@@ -463,7 +467,7 @@ export function TransferWorkspace({
         </div>
 
         {/* Multi-message Chat & Clipboard Composer */}
-        <div className="p-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D1726]">
+        <div className="p-3 sm:p-4 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D1726]">
           <div className="flex items-end gap-2">
             <button
               type="button"
@@ -471,7 +475,7 @@ export function TransferWorkspace({
               onClick={() => fileInputRef.current?.click()}
               title="إرفاق ملفات"
               aria-label="إرفاق ملفات"
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111D30] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors shrink-0"
+              className="hidden sm:flex min-w-[44px] min-h-[44px] items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111D30] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors shrink-0"
             >
               <Paperclip className="w-4.5 h-4.5" />
             </button>
@@ -495,20 +499,21 @@ export function TransferWorkspace({
               disabled={!isConnected}
               placeholder={
                 isConnected
-                  ? 'اكتب رسالة أو الصق رابطاً… (Enter للإرسال)'
-                  : 'اتصل بجهاز أولاً لإرسال الرسائل والملفات'
+                  ? 'اكتب رسالة أو الصق رابطاً…'
+                  : 'اتصل بجهاز أولاً للإرسال'
               }
-              className="flex-1 min-h-[44px] max-h-32 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111D30] text-sm text-slate-900 dark:text-slate-100 resize-y focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-50"
+              className="min-w-0 flex-1 min-h-[44px] max-h-32 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111D30] text-sm text-slate-900 dark:text-slate-100 resize-y focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-50"
             />
 
             <button
               type="button"
               disabled={!isConnected || !composerText.trim()}
               onClick={handleSend}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              aria-label="إرسال"
+              className="min-w-[44px] min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white dark:bg-teal-400 dark:hover:bg-teal-300 dark:text-slate-950 font-semibold text-sm transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Send className="w-4 h-4" aria-hidden="true" />
-              <span>إرسال</span>
+              <span className="hidden sm:inline">إرسال</span>
             </button>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { History, Laptop, Send, Settings } from 'lucide-react';
+import { History, MessageSquare, Send, Settings } from 'lucide-react';
 import type { ActiveTab, ConnectionState } from '../types';
 
 interface TopBarProps {
@@ -109,7 +109,7 @@ export function TopBar({
             ) : (
               <button
                 type="button"
-                onClick={() => onSelectTab('devices')}
+                onClick={() => onSelectTab('transfer')}
                 className="min-h-[36px] px-3 py-1 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0 flex items-center gap-1.5"
               >
                 <span
@@ -136,8 +136,8 @@ export function TopBar({
       >
         <div className="grid grid-cols-4 h-15">
           {[
-            { id: 'transfer' as ActiveTab, label: 'النقل', icon: Send },
-            { id: 'devices' as ActiveTab, label: 'الأجهزة', icon: Laptop },
+            { id: 'transfer' as ActiveTab, label: 'إرسال', icon: Send },
+            { id: 'chat' as ActiveTab, label: 'المحادثة', icon: MessageSquare },
             { id: 'history' as ActiveTab, label: 'السجل', icon: History },
             { id: 'settings' as ActiveTab, label: 'الإعدادات', icon: Settings },
           ].map((tab) => {
