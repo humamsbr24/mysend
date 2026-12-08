@@ -37,7 +37,11 @@ function githubPagesRootSync(): Plugin {
         fs.rmSync(rootAssets, { recursive: true, force: true });
       }
       if (fs.existsSync(distAssets)) {
-        fs.cpSync(distAssets, rootAssets, { recursive: true });
+        fs.mkdirSync(rootAssets, { recursive: true });
+        for (const item of fs.readdirSync(distAssets)) {
+          if (item === 'aistudio') continue;
+          fs.cpSync(path.join(distAssets, item), path.join(rootAssets, item), { recursive: true });
+        }
       }
 
       // Keep root PWA assets synced from public/

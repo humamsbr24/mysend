@@ -107,22 +107,29 @@ function inferDeviceKindFromName(name: string): DeviceKind {
 function loadTrustedDevices(): Record<string, TrustedDevice> {
   try {
     const v2 = localStorage.getItem('ms_trust_v2');
-    if (v2) return JSON.parse(v2) as Record<string, TrustedDevice>;
+    if (v2) {
+      const parsed = JSON.parse(v2) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, TrustedDevice>;
+      }
+    }
     const v1 = localStorage.getItem('ms_trust');
     if (v1) {
-      const parsed = JSON.parse(v1) as Record<string, { name?: string }>;
-      const migrated: Record<string, TrustedDevice> = {};
-      for (const [code, val] of Object.entries(parsed)) {
-        const name = val?.name || 'جهاز محفوظ';
-        migrated[code] = {
-          code,
-          name,
-          deviceKind: inferDeviceKindFromName(name),
-          lastConnectedAt: Date.now(),
-        };
+      const parsed = JSON.parse(v1) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const migrated: Record<string, TrustedDevice> = {};
+        for (const [code, val] of Object.entries(parsed as Record<string, { name?: string }>)) {
+          const name = val?.name || 'جهاز محفوظ';
+          migrated[code] = {
+            code,
+            name,
+            deviceKind: inferDeviceKindFromName(name),
+            lastConnectedAt: Date.now(),
+          };
+        }
+        localStorage.setItem('ms_trust_v2', JSON.stringify(migrated));
+        return migrated;
       }
-      localStorage.setItem('ms_trust_v2', JSON.stringify(migrated));
-      return migrated;
     }
   } catch {
     // ignore
@@ -144,7 +151,10 @@ function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem('ms_settings_v2');
     if (raw) {
-      return { ...base, ...(JSON.parse(raw) as Partial<AppSettings>) };
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ...base, ...(parsed as Partial<AppSettings>) };
+      }
     }
   } catch {
     // ignore
@@ -156,8 +166,10 @@ function loadHistory(): TransferHistoryEntry[] {
   try {
     const raw = localStorage.getItem('ms_history_v2');
     if (raw) {
-      const items = JSON.parse(raw) as TransferHistoryEntry[];
-      return items.map((item) => ({ ...item, canResend: false }));
+      const items = JSON.parse(raw) as unknown;
+      if (Array.isArray(items)) {
+        return (items as TransferHistoryEntry[]).map((item) => ({ ...item, canResend: false }));
+      }
     }
   } catch {
     // ignore
@@ -168,7 +180,10 @@ function loadHistory(): TransferHistoryEntry[] {
 function loadMessages(): ChatMessage[] {
   try {
     const raw = localStorage.getItem('ms_messages_v2');
-    if (raw) return JSON.parse(raw) as ChatMessage[];
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return parsed as ChatMessage[];
+    }
   } catch {
     // ignore
   }
@@ -699,16 +714,23 @@ export function useMySend() {
     [getDeviceDisplayName, handlePacket, notify]
   );
 
-  // Initialize PeerJS
+  // Initialize PeerJS safely
   useEffect(() => {
-    const peer = new Peer(`${PEER_PREFIX}${myCode}`, {
-      config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-        ],
-      },
-    });
+    let peer: Peer;
+    try {
+      peer = new Peer(`${PEER_PREFIX}${myCode}`, {
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+          ],
+        },
+      });
+    } catch {
+      setConnectionState('error');
+      setStatusMessage('تعذّر تهيئة اتصال WebRTC في هذا المتصفح');
+      return;
+    }
     peerRef.current = peer;
 
     peer.on('open', () => {
